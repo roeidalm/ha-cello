@@ -33,7 +33,7 @@ def main() -> int:
         if path.is_symlink() or PRIVATE.search(name):
             findings.append(f"{name} (private path or link)")
             continue
-        data = path.read_bytes().replace(b"brand/icon@2x.png", b"brand/icon.png")
+        data = path.read_bytes()
         for rule, pattern in RULES.items():
             if re.search(pattern, data, re.I):
                 findings.append(f"{name} ({rule})")

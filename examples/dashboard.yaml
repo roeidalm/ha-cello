@@ -12,6 +12,8 @@ views:
             entities:
               - entity: select.cello_vehicle
                 name: רכב לביצוע פעולות
+              - entity: sensor.cello_last_verification
+                name: אימות הפעולה האחרונה בחשבון
               - type: button
                 name: עדכון מ־Cello
                 icon: mdi:refresh
@@ -66,34 +68,84 @@ views:
                       name: סיום צפוי
                     - entity: sensor.cello_parking_amount
                       name: סכום לפי Cello
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: binary_sensor.cello_parking_active
+                state: "on"
+              - condition: state
+                entity: binary_sensor.cello_stop_pending
+                state: "off"
+            card:
+              type: horizontal-stack
+              cards:
+                - type: button
+                  icon: mdi:timer-plus-outline
+                  icon_height: 36px
+                  name: הארכת חניה
+                  tap_action:
+                    action: perform-action
+                    perform_action: cello.extend_parking
+                    data:
+                      confirm: true
+                    confirmation:
+                      text: להאריך את החניה של הרכב שנבחר? ייתכן חיוב נוסף. יש לוודא שהארכה מותרת במקום.
+                      confirm_text: להאריך
+                      dismiss_text: ביטול
+                - type: button
+                  icon: mdi:stop-circle-outline
+                  icon_height: 36px
+                  name: בקשת סיום חניה
+                  tap_action:
+                    action: perform-action
+                    perform_action: cello.request_stop
+                    data:
+                      confirm: true
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: binary_sensor.cello_stop_pending
+                state: "on"
+            card:
+              type: vertical-stack
+              cards:
+                - type: markdown
+                  title: בקשת סיום ממתינה לאישור
+                  content: |-
+                    {% set pending = 'binary_sensor.cello_stop_pending' %}
+                    {% set end = as_timestamp(state_attr(pending, 'ends'), none) %}
+                    {% set expiry = as_timestamp(state_attr(pending, 'expires_at'), none) %}
+                    **רכב {{ (state_attr(pending, 'vehicle') or 'לא ידוע') | e }}** · {{ (state_attr(pending, 'zone') or 'אזור לא ידוע') | e }}
+
+                    {% if end is not none %}החניה מתוכננת להסתיים בשעה {{ end | timestamp_custom('%H:%M') }}.{% else %}שעת הסיום אינה ידועה.{% endif %}
+
+                    {% if expiry is not none %}**אפשר לאשר עד {{ expiry | timestamp_custom('%H:%M:%S') }}**{% else %}**תוקף הבקשה אינו ידוע.**{% endif %}
+
+                    הבקשה לבדה אינה מסיימת את החניה. בדקו את פרטי הרכב והאזור לפני האישור.
                 - type: horizontal-stack
                   cards:
                     - type: button
-                      icon: mdi:timer-plus-outline
+                      icon: mdi:check-circle-outline
                       icon_height: 36px
-                      name: הארכת חניה
+                      name: אישור סיום חניה
                       tap_action:
                         action: perform-action
-                        perform_action: cello.extend_parking
-                        data:
-                          confirm: true
+                        perform_action: button.press
+                        target:
+                          entity_id: button.cello_confirm_stop
                         confirmation:
-                          text: להאריך את החניה של הרכב שנבחר? ייתכן חיוב נוסף. יש לוודא שהארכה מותרת במקום.
-                          confirm_text: להאריך
-                          dismiss_text: ביטול
+                          text: בדקתם את הרכב והאזור בבקשה הממתינה? אישור יסיים עכשיו את החניה בתשלום לרכב זה.
+                          confirm_text: לסיים חניה עכשיו
+                          dismiss_text: חזרה לבדיקה
                     - type: button
-                      icon: mdi:stop-circle-outline
+                      icon: mdi:close-circle-outline
                       icon_height: 36px
-                      name: סיום חניה
+                      name: ביטול הבקשה
                       tap_action:
                         action: perform-action
-                        perform_action: cello.stop_parking
-                        data:
-                          confirm: true
-                        confirmation:
-                          text: לסיים עכשיו את החניה של הרכב שנבחר? מרגע הסיום הרכב לא יהיה מכוסה בתשלום.
-                          confirm_text: לסיים עכשיו
-                          dismiss_text: ביטול
+                        perform_action: button.press
+                        target:
+                          entity_id: button.cello_cancel_stop
       - type: vertical-stack
         cards:
           - type: entities
@@ -127,6 +179,9 @@ views:
             conditions:
               - condition: state
                 entity: binary_sensor.cello_parking_active
+                state: "off"
+              - condition: state
+                entity: binary_sensor.cello_stop_pending
                 state: "off"
               - condition: state
                 entity: select.cello_vehicle

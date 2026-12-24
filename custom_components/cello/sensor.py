@@ -6,6 +6,7 @@ from homeassistant.const import UnitOfTime
 from .entity import CelloEntity
 
 SENSORS = {
+    "last_verification": (SensorDeviceClass.ENUM, None, "mdi:check-decagram-outline"),
     "active_vehicle": (None, None, "mdi:car"),
     "active_location": (None, None, "mdi:map-marker"),
     "parking_starts": (SensorDeviceClass.TIMESTAMP, None, "mdi:clock-start"),
@@ -25,10 +26,14 @@ class CelloSensor(CelloEntity, SensorEntity):
     def __init__(self, entry, key):
         super().__init__(entry, key)
         self._attr_device_class, self._attr_native_unit_of_measurement, self._attr_icon = SENSORS[key]
+        if key == "last_verification":
+            self._attr_options = ["checking", "confirmation_required", "verified", "unverified"]
 
     @property
     def available(self) -> bool:
         c = self.coordinator
+        if self.key == "last_verification":
+            return True
         return super().available and not (
             self.key == "tariff" and c.zone_id is not None and c.schedules is None
         )
@@ -36,6 +41,8 @@ class CelloSensor(CelloEntity, SensorEntity):
     @property
     def native_value(self):
         c = self.coordinator
+        if self.key == "last_verification":
+            return c.last_result.get("status")
         if self.key == "active_sessions":
             return len(c.data or [])
         if self.key == "tariff":
@@ -72,6 +79,8 @@ class CelloSensor(CelloEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         c = self.coordinator
+        if self.key == "last_verification":
+            return dict(c.last_result)
         if self.key == "active_sessions":
             return {"sessions": [p.summary() for p in c.data or []]}
         if self.key == "tariff":

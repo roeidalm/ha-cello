@@ -81,11 +81,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             if not runtime.last_update_success:
                 raise HomeAssistantError("Could not refresh Cello")
             return {"sessions": [p.summary() for p in runtime.data], "vehicles": runtime.vehicles}
+        if call.service == "request_stop":
+            if call.context.parent_id:
+                raise ServiceValidationError("Open the Cello dashboard to request a stop")
+            return runtime.request_stop(dict(data), call.context.user_id)
         return await runtime.change(call.service, dict(data))
 
     for name, schema in {
         "start_parking": {**MUTATION, **LOCATION, **ACCEPT},
-        "stop_parking": {**MUTATION, **SESSION},
+        "request_stop": {**MUTATION, **SESSION},
         "extend_parking": {**MUTATION, **SESSION, **ACCEPT},
         "get_parking": ACCOUNT,
         "get_locations": {**ACCOUNT, vol.Optional("city_id"): cv.positive_int},

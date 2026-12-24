@@ -80,6 +80,15 @@
       },
       "tariff": {
         "name": "Tariff"
+      },
+      "last_verification": {
+        "name": "Last verification",
+        "state": {
+          "checking": "Checking",
+          "verified": "Verified with Cello",
+          "unverified": "Unverified — check Cello",
+          "confirmation_required": "Additional approval required"
+        }
       }
     },
     "binary_sensor": {
@@ -88,6 +97,9 @@
       },
       "expiring_soon": {
         "name": "Expiring soon"
+      },
+      "stop_pending": {
+        "name": "Stop pending"
       }
     },
     "select": {
@@ -104,6 +116,12 @@
     "button": {
       "refresh": {
         "name": "Refresh"
+      },
+      "confirm_stop": {
+        "name": "Confirm stop"
+      },
+      "cancel_stop": {
+        "name": "Cancel stop"
       }
     }
   },
@@ -164,28 +182,6 @@
         }
       }
     },
-    "stop_parking": {
-      "name": "Stop parking",
-      "description": "Stops the active session for the chosen vehicle.",
-      "fields": {
-        "config_entry_id": {
-          "name": "Account",
-          "description": "Required if several accounts are loaded."
-        },
-        "vehicle": {
-          "name": "Vehicle",
-          "description": "Plate as listed in Cello. Defaults to the selected vehicle."
-        },
-        "session_id": {
-          "name": "Session ID",
-          "description": "Restrict the request to this active session."
-        },
-        "confirm": {
-          "name": "Confirm action",
-          "description": "Required. May incur charges or end coverage."
-        }
-      }
-    },
     "get_parking": {
       "name": "Get parking",
       "description": "Refreshes registered vehicles’ active street sessions.",
@@ -235,6 +231,28 @@
         "city": {
           "name": "City name",
           "description": "Exact name in the public catalog. Leave empty to list cities."
+        }
+      }
+    },
+    "request_stop": {
+      "name": "Request stop",
+      "description": "Prepare a stop for the current vehicle. The same user must approve separately within 60 seconds.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "vehicle": {
+          "name": "Vehicle",
+          "description": "Plate as listed in Cello. Defaults to the selected vehicle."
+        },
+        "session_id": {
+          "name": "Session ID",
+          "description": "Restrict the request to this active session."
+        },
+        "confirm": {
+          "name": "Confirm action",
+          "description": "Prepare the request only. A separate approval is required."
         }
       }
     }

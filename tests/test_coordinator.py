@@ -26,6 +26,7 @@ SESSION = Parking(987, CAR, 5, 12, "חוף", NOW - timedelta(hours=2), NOW + tim
 EXTENDED = replace(SESSION, end=SESSION.end + timedelta(hours=1))
 CONFIRM = {"confirm": True}
 ACCEPT = {**CONFIRM, "accept_confirmation": True}
+APPROVAL = coordinator.StopRequest(SESSION, "testuser", float("inf"), NOW)
 
 
 @pytest.fixture
@@ -33,6 +34,7 @@ def parking(monkeypatch):
     monkeypatch.setattr(coordinator, "persistent_notification", Mock())
     client = Mock(spec=CelloClient)
     client.active.return_value = [SESSION]
+    client.app_active.return_value = [SESSION]
     client.vehicles.return_value = [CAR, OTHER]
     client.locations.return_value = {5: ("עיר", {12: "חוף", 13: "מרכז"}), 8: ("עיר אחרת", {20: "פארק"})}
     client.tariffs.return_value = []
@@ -47,8 +49,17 @@ def parking(monkeypatch):
 @pytest.mark.parametrize("confirm", [False, None, 1, "true"])
 async def test_only_explicit_confirmation_authorizes_writes(parking, confirm):
     with pytest.raises(ServiceValidationError):
-        await parking.change("stop_parking", {"confirm": confirm})
+        await parking.change("stop_parking", {"confirm": confirm}, approval=APPROVAL)
     parking.client.active.assert_not_awaited()
+    parking.client.app_active.assert_not_awaited()
+    parking.client.change.assert_not_awaited()
+
+
+async def test_confirm_flag_alone_never_authorizes_stop(parking):
+    with pytest.raises(ServiceValidationError):
+        await parking.change("stop_parking", CONFIRM)
+    parking.client.active.assert_not_awaited()
+    parking.client.app_active.assert_not_awaited()
     parking.client.change.assert_not_awaited()
 
 
@@ -73,8 +84,9 @@ async def test_only_explicit_confirmation_authorizes_writes(parking, confirm):
 async def test_never_write_on_stale_ambiguous_or_invalid_target(parking, shown, remote, action, args):
     parking.data = shown
     parking.client.active.return_value = remote
+    approval = APPROVAL if action == "stop_parking" else None
     with pytest.raises(ServiceValidationError):
-        await parking.change(action, {**CONFIRM, **args})
+        await parking.change(action, {**CONFIRM, **args}, approval=approval)
     parking.client.change.assert_not_awaited()
 
 
@@ -82,11 +94,13 @@ async def test_extend_uses_actual_location_and_blocks_double_tap(parking):
     await parking.choose("city", 8)
     assert parking.zone_id == 20
     parking.client.active.side_effect = [[SESSION], [EXTENDED], [EXTENDED], [EXTENDED]]
+    parking.client.app_active.return_value = [EXTENDED]
     result = await parking.change("extend_parking", CONFIRM)
-    assert result["verified"] and result["parking"] == EXTENDED.summary()
+    assert result["verified"] and result["app_verified"] and result["parking"] == EXTENDED.summary()
     with pytest.raises(ServiceValidationError):
         await parking.change("extend_parking", CONFIRM)
     parking.client.change.assert_awaited_once_with("extend_parking", CAR, 5, 12, SESSION, None)
+    parking.client.app_active.assert_awaited_once()
 
 
 async def test_in_flight_write_rejected_and_stop_verified(parking):
@@ -97,17 +111,20 @@ async def test_in_flight_write_rejected_and_stop_verified(parking):
         await release.wait()
 
     parking.client.active.side_effect = [[SESSION], []]
+    parking.client.app_active.return_value = []
     parking.client.change.side_effect = delayed
     async with asyncio.timeout(2):
-        first = asyncio.create_task(parking.change("stop_parking", CONFIRM))
+        first = asyncio.create_task(parking.change("stop_parking", CONFIRM, approval=APPROVAL))
         try:
             await started.wait()
             with pytest.raises(ServiceValidationError):
-                await parking.change("stop_parking", CONFIRM)
+                await parking.change("stop_parking", CONFIRM, approval=APPROVAL)
         finally:
             release.set()
             result = await first
-    assert result["verified"] and result["parking"] is None and parking.selected is None
+    assert result["verified"] and result["app_verified"]
+    assert result["parking"] is None and parking.selected is None
+    parking.client.app_active.assert_awaited_once()
     parking.client.change.assert_awaited_once_with("stop_parking", CAR, 5, 12, SESSION, None)
 
 
@@ -129,7 +146,7 @@ async def test_tap_during_poll_cannot_stop_a_replacement_session(parking):
         pending_poll = asyncio.create_task(poll())
         await polling.wait()
         assert parking.selected == SESSION
-        tap = asyncio.create_task(parking.change("stop_parking", CONFIRM))
+        tap = asyncio.create_task(parking.change("stop_parking", CONFIRM, approval=APPROVAL))
         await asyncio.sleep(0)
         release.set()
         await pending_poll
@@ -152,9 +169,11 @@ async def test_server_confirmation_is_one_use_and_bound_to_action_vehicle_and_pl
         with pytest.raises(ServiceValidationError):
             await parking.change("start_parking", {**ACCEPT, **args})
     parking.client.change.assert_awaited_once_with("start_parking", CAR, 5, 12, None, None)
+    parking.client.app_active.assert_not_awaited()
     parking.client.active.side_effect = [[], [SESSION]]
     result = await parking.change("start_parking", ACCEPT)
-    assert result["verified"] and result["parking"] == SESSION.summary()
+    assert result["verified"] and result["app_verified"] and result["parking"] == SESSION.summary()
+    parking.client.app_active.assert_awaited_once()
     parking.client.change.assert_awaited_with("start_parking", CAR, 5, 12, None, "test-code")
     # The same code cannot be reused after the duplicate guard expires but before its own deadline.
     now += 61
@@ -172,7 +191,7 @@ async def test_decline_mismatched_or_expired_confirmation(parking, monkeypatch):
     with pytest.raises(ServiceValidationError, match="Review offer"):
         await parking.change("extend_parking", CONFIRM)
     with pytest.raises(ServiceValidationError):
-        await parking.change("stop_parking", ACCEPT)
+        await parking.change("stop_parking", ACCEPT, approval=APPROVAL)
     now += 91
     with pytest.raises(ServiceValidationError):
         await parking.change("extend_parking", ACCEPT)
@@ -182,6 +201,7 @@ async def test_decline_mismatched_or_expired_confirmation(parking, monkeypatch):
 @pytest.mark.parametrize("after", [[SESSION], [], [replace(EXTENDED, zone_id=13)], CelloError("offline")])
 async def test_unverified_write_cannot_retry_immediately(parking, after):
     parking.client.active.side_effect = [[SESSION], after]
+    parking.client.app_active.side_effect = [after]
     with pytest.raises(HomeAssistantError):
         await parking.change("extend_parking", CONFIRM)
     if isinstance(after, CelloError):
@@ -190,20 +210,45 @@ async def test_unverified_write_cannot_retry_immediately(parking, after):
         await parking.change("extend_parking", CONFIRM)
     parking.client.change.assert_awaited_once()
     assert parking.client.active.await_count == 2
+    parking.client.app_active.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("action", "after", "app_after"),
+    [
+        ("stop_parking", [], [SESSION]),
+        ("extend_parking", [EXTENDED], [SESSION]),
+    ],
+)
+async def test_independent_app_read_disagrees_with_reported_success(parking, action, after, app_after):
+    """A seemingly successful primary read cannot mask stale app state."""
+    parking.client.active.side_effect = [[SESSION], after]
+    parking.client.app_active.return_value = app_after
+    approval = APPROVAL if action == "stop_parking" else None
+    with pytest.raises(HomeAssistantError):
+        await parking.change(action, CONFIRM, approval=approval)
+    assert not parking.last_update_success
+    with pytest.raises(ServiceValidationError):
+        await parking.change(action, CONFIRM, approval=approval)
+    parking.client.change.assert_awaited_once()
+    parking.client.app_active.assert_awaited_once()
+    assert parking.client.active.await_count == 2
 
 
 async def test_interrupted_post_verified_from_server_without_retry(parking):
     parking.client.change.side_effect = CelloError("request timed out")
     parking.client.active.side_effect = [[SESSION], [EXTENDED]]
+    parking.client.app_active.return_value = [EXTENDED]
     result = await parking.change("extend_parking", CONFIRM)
-    assert result["verified"] and parking.selected == EXTENDED
+    assert result["verified"] and result["app_verified"] and parking.selected == EXTENDED
+    parking.client.app_active.assert_awaited_once()
     parking.client.change.assert_awaited_once()
 
 
 async def test_expired_authorization_triggers_reauth_without_writes(parking):
     parking.client.active.side_effect = AuthError()
     with pytest.raises(HomeAssistantError):
-        await parking.change("stop_parking", CONFIRM)
+        await parking.change("stop_parking", CONFIRM, approval=APPROVAL)
     parking.entry.async_start_reauth.assert_called_once_with(parking.hass)
     parking.client.change.assert_not_awaited()
     with pytest.raises(ConfigEntryAuthFailed):

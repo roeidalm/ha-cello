@@ -145,7 +145,13 @@ class CelloClient:
         self.customer_id = customer_id
 
     async def _request(
-        self, route: str, *, body: dict | str | None = None, params: dict | None = None, public: bool = False
+        self,
+        route: str,
+        *,
+        body: dict | str | None = None,
+        params: dict | None = None,
+        public: bool = False,
+        fresh: bool = False,
     ) -> dict:
         headers = {
             "Content-Type": "application/json",
@@ -156,6 +162,8 @@ class CelloClient:
             "OS-Version": "26.6",
             "App-Version": APP_VERSION,
         }
+        if fresh:
+            headers["Cache-Control"] = "no-cache"
         if self._app_key:
             headers["App-Key"] = self._app_key
         if not public:
@@ -238,16 +246,29 @@ class CelloClient:
         return result
 
     async def active(self) -> list[Parking]:
-        doc = await self._request("ParkingSession/GetActiveParkingSessions")
+        """Read current street parking from the dedicated sessions endpoint."""
+        doc = await self._request("ParkingSession/GetActiveParkingSessions", fresh=True)
+        return self._parse_active(_rows(doc, "ActiveParks"))
+
+    async def app_active(self) -> list[Parking]:
+        """Independently read the app's parking list and discard the rest of its status."""
+        doc = await self._request("App/GetStatus", fresh=True)
+        return self._parse_active(_rows(doc, "ActiveParkingSessions"))
+
+    def _parse_active(self, rows: list[dict]) -> list[Parking]:
+        """Apply the same account and street-parking checks to both views."""
         result = []
-        for row in _rows(doc, "ActiveParks"):
-            if row.get("Close") is True or row.get("TransactionType") == 2:
+        for row in rows:
+            if row.get("Close") is True:
                 continue
-            if row.get("TransactionType") != 1:
+            kind = row.get("TransactionType")
+            if type(kind) is not int or kind not in (1, 2):
                 raise CelloError("Unrecognized parking type")
+            if kind == 2:
+                continue
             if row.get("Close") is not False:
                 raise CelloError("Missing session status")
-            if self.customer_id and str(row.get("CustomerID")) != self.customer_id:
+            if not self.customer_id or str(row.get("CustomerID")) != self.customer_id:
                 raise CelloError("Unexpected account in parking data")
             result.append(Parking.parse(row))
         return result

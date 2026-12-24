@@ -45,7 +45,7 @@ extend_parking:
     accept_confirmation:
       selector:
         boolean: {}
-stop_parking:
+request_stop:
   fields:
     config_entry_id:
       selector:

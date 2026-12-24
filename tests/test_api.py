@@ -19,6 +19,8 @@ ACCOUNT = {
 SECRETS = (PHONE, OTP, REGISTRATION, ACCOUNT["token"], ACCOUNT["app_key"], ACCOUNT["session_id"])
 PARKING = BASE_URL + "ParkingSession/"
 ACTIVE = PARKING + "GetActiveParkingSessions"
+APP_STATUS = BASE_URL + "App/GetStatus"
+PARKING_READS = [("active", ACTIVE, "ActiveParks"), ("app_active", APP_STATUS, "ActiveParkingSessions")]
 TARIFFS = BASE_URL + "Info/GetTariffs?cityId=4&zoneId=9"
 ROW = {
     "ID": 45678,
@@ -104,6 +106,8 @@ async def test_missing_credentials_make_no_request(http, session):
         await empty.request_sms(PHONE)
     with pytest.raises(AuthError):
         await empty.active()
+    with pytest.raises(AuthError):
+        await empty.app_active()
     assert not http.requests
 
 
@@ -129,10 +133,13 @@ async def test_invalid_otp_never_reports_sensitive_details(http, client, caplog)
         ({"exception": TimeoutError(str(SECRETS))}, CelloError),
     ],
 )
-async def test_failure_is_not_reported_as_empty_parking_or_leaked(http, client, reply, expected, caplog):
-    http.get(ACTIVE, **reply)
+@pytest.mark.parametrize(("method", "url"), [(name, url) for name, url, _ in PARKING_READS])
+async def test_failure_is_not_reported_as_empty_parking_or_leaked(
+    http, client, method, url, reply, expected, caplog
+):
+    http.get(url, **reply)
     with pytest.raises(expected) as exc:
-        await client.active()
+        await getattr(client, method)()
     assert type(exc.value) is expected
     assert not any(secret in repr(exc.value) + caplog.text for secret in SECRETS)
     assert len(requests(http)) == 1
@@ -162,6 +169,44 @@ async def test_three_hour_session_uses_server_clock_and_jerusalem_offset(http, c
     assert await client.active() == []
 
 
+async def test_independent_fresh_reads_expose_only_their_own_parking_rows(http, client, caplog):
+    other = {**ROW, "ID": 55555, "CarNumber": "00005555"}
+    http.get(ACTIVE, payload={"Status": 200, "ActiveParks": [ROW]})
+    http.get(
+        APP_STATUS,
+        payload={
+            "Status": 200,
+            "ActiveParkingSessions": [{"Close": True}, {"TransactionType": 2}, ROW, other],
+            "ActiveParks": [],
+            "AccountDetails": {"private": str(SECRETS)},
+        },
+    )
+    http.get(APP_STATUS, payload={"Status": 200, "ActiveParkingSessions": []})
+    assert await client.active() == [Parking.parse(ROW)]
+    from_app = await client.app_active()
+    assert from_app == [Parking.parse(ROW), Parking.parse(other)]
+    assert await client.app_active() == []
+    assert not any(secret in repr((client, from_app)) + caplog.text for secret in SECRETS)
+    reads = requests(http)
+    assert [url for _, url, _ in reads] == [ACTIVE, APP_STATUS, APP_STATUS]
+    for method, _, kwargs in reads:
+        assert method == "GET" and not kwargs["params"] and kwargs["json"] is None
+        assert kwargs["allow_redirects"] is False
+        assert kwargs["headers"]["Cache-Control"] == "no-cache"
+        assert kwargs["headers"]["Authorization"] == "Basic " + ACCOUNT["token"]
+        assert kwargs["headers"]["App-Key"] == ACCOUNT["app_key"]
+        assert kwargs["headers"]["SessionID"] == ACCOUNT["session_id"]
+
+
+async def test_missing_app_list_cannot_be_treated_as_an_empty_or_primary_list(http, client, caplog):
+    http.get(APP_STATUS, payload={"Status": 200, "ActiveParks": [ROW], "Private": str(SECRETS)})
+    with pytest.raises(CelloError) as exc:
+        await client.app_active()
+    assert not any(secret in repr(exc.value) + caplog.text for secret in SECRETS)
+    assert len(requests(http)) == 1
+
+
+@pytest.mark.parametrize(("method", "url", "key"), PARKING_READS)
 @pytest.mark.parametrize(
     "rows",
     [
@@ -169,15 +214,18 @@ async def test_three_hour_session_uses_server_clock_and_jerusalem_offset(http, c
         {},
         [None],
         [{**ROW, "CustomerID": 143}],
+        [{**ROW, "CustomerID": None}],
+        [{**ROW, "TransactionType": True}],
+        [{**ROW, "TransactionType": 99}],
         [{**ROW, "Close": None}],
         [{**ROW, "DateOut": "not a timestamp"}],
         [{**ROW, "ID": True}],
     ],
 )
-async def test_unusable_or_wrong_account_parking_fails_closed(http, client, rows):
-    http.get(ACTIVE, payload={"Status": 200, "ActiveParks": rows})
+async def test_unusable_or_wrong_account_parking_fails_closed(http, client, method, url, key, rows):
+    http.get(url, payload={"Status": 200, key: rows})
     with pytest.raises(CelloError):
-        await client.active()
+        await getattr(client, method)()
 
 
 async def test_location_selection_and_tariff_scope(http, client):

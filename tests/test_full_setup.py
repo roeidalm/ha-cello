@@ -10,7 +10,7 @@ import yaml
 from homeassistant import loader
 from homeassistant.bootstrap import async_from_config_dict
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 
 from custom_components.cello.api import ISRAEL, CelloClient, Parking
@@ -39,8 +39,10 @@ async def test_setup_and_services(tmp_path):
     def state(entity_id):
         return hass.states.get(entity_id).state
 
-    async def action(name, **data):
-        return await hass.services.async_call("cello", name, data, blocking=True, return_response=True)
+    async def action(name, context=None, **data):
+        return await hass.services.async_call(
+            "cello", name, data, blocking=True, return_response=True, context=context
+        )
 
     async def choose(kind, option):
         await hass.services.async_call(
@@ -103,14 +105,59 @@ async def test_setup_and_services(tmp_path):
         )
         client.change.assert_not_awaited()
         with pytest.raises(vol.Invalid):
-            await action("stop_parking", confirm=False)
+            await action("request_stop", confirm=False)
         with pytest.raises(ServiceValidationError):
             await action("start_parking", confirm=True)
         client.change.assert_not_awaited()
+        assert not hass.services.has_service("cello", "stop_parking")
+        user = await hass.auth.async_create_user("Synthetic test")
+        owner = Context(user_id=user.id)
+
+        async def press(which, context):
+            await hass.services.async_call(
+                "button",
+                "press",
+                {"entity_id": f"button.cello_{which}_stop"},
+                blocking=True,
+                context=context,
+            )
+
+        with pytest.raises(ServiceValidationError):
+            await action("request_stop", confirm=True)
+        with pytest.raises(ServiceValidationError):
+            await action("request_stop", confirm=True, context=Context(user_id=user.id, parent_id=owner.id))
+        pending = await action("request_stop", confirm=True, session_id=PARKED.id, context=owner)
+        assert pending["pending"] and pending["session_id"] == PARKED.id
+        assert state("binary_sensor.cello_stop_pending") == "on"
+        assert hass.states.get("binary_sensor.cello_stop_pending").attributes["vehicle"] == VEHICLE
+        with pytest.raises(ServiceValidationError):
+            await press("confirm", Context(user_id=user.id, parent_id=owner.id))
+        with pytest.raises(ServiceValidationError):
+            await entry.runtime_data.confirm_stop("different-user")
+        await press("cancel", Context(user_id=user.id))
+        assert state("binary_sensor.cello_stop_pending") == "off"
+        client.change.assert_not_awaited()
+        await action("request_stop", confirm=True, context=owner)
+        with patch("custom_components.cello.coordinator.monotonic", return_value=float("inf")):
+            with pytest.raises(ServiceValidationError):
+                await entry.runtime_data.confirm_stop(user.id)
+        assert state("binary_sensor.cello_stop_pending") == "off"
+        await action("request_stop", confirm=True, context=owner)
+        await choose("vehicle", "12340000")
+        assert state("binary_sensor.cello_stop_pending") == "off"
+        await choose("vehicle", VEHICLE)
+        await action("request_stop", confirm=True, session_id=PARKED.id, context=owner)
+        client.change.assert_not_awaited()
         client.active.side_effect = [[PARKED], []]
-        result = await action("stop_parking", confirm=True, session_id=PARKED.id)
+        client.app_active.return_value = []
+        await press("confirm", Context(user_id=user.id))
         client.change.assert_awaited_once_with("stop_parking", VEHICLE, 4, 2, PARKED, None)
-        assert result["verified"] and result["parking"] is None
+        client.app_active.assert_awaited_once()
+        assert state("sensor.cello_last_verification") == "verified"
+        assert hass.states.get("sensor.cello_last_verification").attributes["action"] == "stop_parking"
+        assert state("binary_sensor.cello_stop_pending") == "off"
+        with pytest.raises(ServiceValidationError):
+            await entry.runtime_data.confirm_stop(user.id)
         assert state("binary_sensor.cello_parking_active") == "off"
         assert state("sensor.cello_minutes_remaining") == "unknown"
         assert await hass.config_entries.async_unload(entry.entry_id)

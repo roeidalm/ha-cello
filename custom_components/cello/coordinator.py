@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import AuthError, CelloClient, CelloError, ConfirmationNeeded, Locations, Parking
@@ -18,6 +21,22 @@ from .const import DEFAULT_WARNING, DOMAIN, POLL_SECONDS
 
 _LOGGER = logging.getLogger(__name__)
 type CelloEntry = ConfigEntry[CelloCoordinator]
+
+
+STOP_WINDOW = 60
+
+
+def _identity(p: Parking) -> tuple:
+    """The session keys that must agree across refreshes and Cello views."""
+    return p.id, p.vehicle, p.city_id, p.zone_id, p.start, p.end
+
+
+@dataclass(frozen=True)
+class StopRequest:
+    parking: Parking
+    user_id: str
+    deadline: float
+    expires_at: datetime
 
 
 class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
@@ -41,6 +60,9 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self._warned: dict[int, str] = {}
         self._pending: tuple[tuple, float, str | int] | None = None
         self._changing = False
+        self.stop_request: StopRequest | None = None
+        self.last_result: dict = {}
+        self._cancel_timer: Callable[[], None] | None = None
         self._completed: dict[tuple[str, str], float] = {}
         self._cooldown: dict[str, float] = {}
 
@@ -65,12 +87,17 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
 
     @callback
     def dismiss(self) -> None:
+        self._clear_stop()
         for parking_id in self._warned:
             persistent_notification.async_dismiss(self.hass, self._notification(parking_id))
         self._warned.clear()
 
     @callback
     def update_warnings(self, sessions: list[Parking]) -> None:
+        if (pending := self.stop_request) and not any(
+            _identity(p) == _identity(pending.parking) and p.minutes > 0 for p in sessions
+        ):
+            self._clear_stop()
         nearing = {p.id: p.end.isoformat() for p in sessions if 0 < p.minutes <= self.warning}
         for pid, end in self._warned.items():
             if nearing.get(pid) != end:
@@ -161,6 +188,8 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
     async def choose(self, kind: str, value: str | int) -> None:
         async with self._lock:
             if kind == "vehicle" and value in self.vehicle_choices:
+                if value != self.vehicle:
+                    self._clear_stop()
                 self.vehicle = str(value)
                 if self.selected and not self._destination_chosen:
                     self._follow_parking(self.selected)
@@ -189,10 +218,69 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
     def vehicle_choices(self) -> list[str]:
         return sorted(set(self.vehicles) | {s.vehicle for s in self.data or []})
 
-    async def change(self, action: str, args: dict) -> dict:
+    @callback
+    def _clear_stop(self) -> None:
+        if self._cancel_timer:
+            self._cancel_timer()
+            self._cancel_timer = None
+        self.stop_request = None
+
+    @callback
+    def _expire_stop(self, _now) -> None:
+        self._clear_stop()
+        self.async_update_listeners()
+
+    @callback
+    def request_stop(self, args: dict, user_id: str | None) -> dict:
+        """Prepare a local prompt only. This path cannot call a parking endpoint."""
+        if not user_id or args.get("confirm") is not True or self._changing:
+            raise ServiceValidationError("Request a stop directly from a signed-in Home Assistant account")
+        if self.stop_request and self.stop_request.deadline > monotonic():
+            raise ServiceValidationError("A stop request is already pending")
+        p = self.selected
+        if not self.last_update_success or not p or not p.minutes:
+            raise ServiceValidationError("Refresh and select an active parking session")
+        if args.get("vehicle", p.vehicle) != p.vehicle or args.get("session_id", p.id) != p.id:
+            raise ServiceValidationError("Selected parking no longer matches the request")
+        if sum(row.vehicle == p.vehicle for row in self.data) != 1:
+            raise ServiceValidationError("Ambiguous parking session")
+        self._clear_stop()
+        expires = datetime.now(UTC) + timedelta(seconds=STOP_WINDOW)
+        self.stop_request = StopRequest(p, user_id, monotonic() + STOP_WINDOW, expires)
+        self._cancel_timer = async_call_later(self.hass, STOP_WINDOW, self._expire_stop)
+        self.async_update_listeners()
+        return {"pending": True, "expires_at": expires.isoformat(), "session_id": p.id}
+
+    @callback
+    def cancel_stop(self, user_id: str | None) -> None:
+        if not user_id or not self.stop_request or user_id != self.stop_request.user_id:
+            raise ServiceValidationError("No stop request for this user")
+        self._expire_stop(None)
+
+    async def confirm_stop(self, user_id: str | None) -> dict:
+        pending = self.stop_request
+        if not user_id or not pending or pending.user_id != user_id:
+            raise ServiceValidationError("No stop request for this user")
+        self._expire_stop(None)
+        if (
+            not self.last_update_success
+            or monotonic() >= pending.deadline
+            or not self.selected
+            or _identity(self.selected) != _identity(pending.parking)
+        ):
+            raise ServiceValidationError("Stop approval expired or the parking session changed")
+        return await self.change(
+            "stop_parking",
+            {"vehicle": pending.parking.vehicle, "session_id": pending.parking.id, "confirm": True},
+            approval=pending,
+        )
+
+    async def change(self, action: str, args: dict, *, approval: StopRequest | None = None) -> dict:
         """Reject duplicate, ambiguous, stale and unconfirmed actions."""
         if args.get("confirm") is not True:
             raise ServiceValidationError("Set confirm to true to authorize this parking action")
+        if action == "stop_parking" and not approval:
+            raise ServiceValidationError("Request a stop and confirm it separately")
         if self._changing:
             raise ServiceValidationError("A parking action is already in progress")
         vehicle = args.get("vehicle", self.vehicle)
@@ -206,7 +294,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self._changing = True
         try:
             async with self._lock:
-                return await self._change_locked(action, args, vehicle, city, zone, shown)
+                return await self._change_locked(action, args, vehicle, city, zone, shown, approval)
         except AuthError as err:
             self.entry.async_start_reauth(self.hass)
             raise HomeAssistantError("Sign in to Cello again") from err
@@ -215,7 +303,25 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         finally:
             self._changing = False
 
-    async def _change_locked(self, action, args, vehicle, city, zone, shown) -> dict:
+    @callback
+    def _result(self, action: str, vehicle: str, status: str) -> None:
+        self.last_result = {
+            "action": action,
+            "vehicle": vehicle,
+            "status": status,
+            "checked_at": datetime.now(UTC).isoformat(),
+        }
+        self.async_update_listeners()
+        if status in ("verified", "unverified"):
+            self.hass.bus.async_fire(
+                "cello_parking_result",
+                {
+                    "config_entry_id": self.entry.entry_id,
+                    **self.last_result,
+                },
+            )
+
+    async def _change_locked(self, action, args, vehicle, city, zone, shown, approval) -> dict:
         if monotonic() < max(self._cooldown.get(vehicle, 0), self._completed.get((action, vehicle), 0)):
             raise ServiceValidationError("Recent parking request. Check the refreshed state before retrying")
         sessions = await self.client.active()
@@ -236,12 +342,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             if len(matches) != 1 or len(shown) != 1:
                 raise ServiceValidationError("Exactly one active session must be visible for this vehicle")
             before = matches[0]
-            if (shown[0].id, shown[0].end, shown[0].city_id, shown[0].zone_id) != (
-                before.id,
-                before.end,
-                before.city_id,
-                before.zone_id,
-            ) or before.minutes == 0:
+            if _identity(shown[0]) != _identity(before) or before.minutes == 0:
                 raise ServiceValidationError("Parking changed or expired. Review the updated state")
             if args.get("session_id", before.id) != before.id:
                 raise ServiceValidationError("The requested parking session has changed")
@@ -261,33 +362,74 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 raise ServiceValidationError("No matching pending Cello confirmation")
             code = self._pending[2]
         self._pending = None
+        if action == "stop_parking" and (
+            not approval
+            or not before
+            or _identity(before) != _identity(approval.parking)
+            or self.vehicle != vehicle
+            or monotonic() >= approval.deadline
+        ):
+            raise ServiceValidationError("Stop approval expired or the session changed")
         self._cooldown[vehicle] = monotonic() + 60
+        self._result(action, vehicle, "checking")
+        try:
+            result = await self._send_and_verify(action, vehicle, city, zone, before, code)
+        except ServiceValidationError:
+            self._result(action, vehicle, "confirmation_required")
+            raise
+        except (CelloError, HomeAssistantError, asyncio.CancelledError):
+            self._result(action, vehicle, "unverified")
+            raise
+        self._result(action, vehicle, "verified")
+        return result
+
+    async def _send_and_verify(self, action, vehicle, city, zone, before, code) -> dict:
         error = None
         try:
             await self.client.change(action, vehicle, city, zone, before, code)
         except ConfirmationNeeded as err:
+            identity = (
+                action,
+                vehicle,
+                city,
+                zone,
+                before.id if before else None,
+                before.end if before else None,
+            )
             self._pending = (identity, monotonic() + 90, err.code)
             self._cooldown.pop(vehicle, None)
             raise ServiceValidationError(
                 f"{err} — Review this Cello message. To accept, resubmit the same action "
                 "with accept_confirmation enabled within 90 seconds."
             ) from None
-        except AuthError:
-            raise
         except CelloError as err:
             error = err
-        try:
-            after = await self.client.active()
-        except CelloError as err:
-            self.async_set_update_error(UpdateFailed("Could not verify parking"))
-            if isinstance(err, AuthError):
-                raise
-            raise HomeAssistantError("Parking result unknown. Check Cello before retrying") from None
+        after, app = await asyncio.gather(
+            self.client.active(), self.client.app_active(), return_exceptions=True
+        )
+        if isinstance(error, AuthError):
+            raise error
+        for view in (after, app):
+            if isinstance(view, asyncio.CancelledError):
+                raise view
+            if isinstance(view, AuthError):
+                self.async_set_update_error(UpdateFailed("Cello authorization expired during verification"))
+                raise view
+        if not isinstance(after, list) or not isinstance(app, list):
+            self.async_set_update_error(UpdateFailed("Could not verify both Cello views"))
+            raise HomeAssistantError("Parking result unknown. Check Cello before retrying")
+
+        def keys(rows):
+            return sorted(_identity(p) for p in rows if p.vehicle == vehicle)
+
+        if keys(after) != keys(app):
+            self.async_set_update_error(UpdateFailed("Cello account and session views disagree"))
+            raise HomeAssistantError("Parking result unverified. Check Cello before retrying")
         self.async_set_updated_data(after)
         self.update_warnings(after)
         current = [p for p in after if p.vehicle == vehicle]
         if action == "stop_parking":
-            verified = not current
+            verified = not current and not any(p.id == before.id for p in after + app)
         else:
             verified = (
                 len(current) == 1
@@ -301,4 +443,9 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             raise HomeAssistantError(f"{reason}. Check parking before retrying")
         self._cooldown.pop(vehicle, None)
         self._completed[(action, vehicle)] = monotonic() + 60
-        return {"verified": True, "vehicle": vehicle, "parking": current[0].summary() if current else None}
+        return {
+            "verified": True,
+            "app_verified": True,
+            "vehicle": vehicle,
+            "parking": current[0].summary() if current else None,
+        }
