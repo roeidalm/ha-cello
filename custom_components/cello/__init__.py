@@ -47,7 +47,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         url = "/cello-static/cello-card.js"
         path = Path(__file__).with_name("cello-card.js")
         await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), False)])
-        add_extra_js_url(hass, f"{url}?v=0.3.1")
+        add_extra_js_url(hass, f"{url}?v=0.4.0")
 
     def coordinator(call: ServiceCall) -> CelloCoordinator:
         entries = [
@@ -113,7 +113,14 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     for name, schema in {
         **{name: {**ACCOUNT, **schema} for name, schema in SCHEMAS.items()},
-        "start_parking": {**MUTATION, **LOCATION, **ACCEPT},
+        "start_parking": {
+            **MUTATION,
+            **LOCATION,
+            **ACCEPT,
+            vol.Inclusive("expected_close", "hours"): str,
+            vol.Inclusive("expected_price", "hours"): vol.All(vol.Any(float, int), vol.Range(min=0)),
+            vol.Inclusive("expected_tariff", "hours"): cv.positive_int,
+        },
         "request_stop": {**MUTATION, **SESSION},
         "extend_parking": {**MUTATION, **SESSION, **ACCEPT},
         "get_parking": ACCOUNT,

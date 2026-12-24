@@ -243,6 +243,7 @@ async def test_location_selection_and_tariff_scope(http, client):
     tariff = {"CityID": 4, "ZoneID": 9, "DaysOfWeek": 31, "Price": 6.5}
     http.get(TARIFFS, payload={"Status": 200, "List": [tariff]})
     assert await client.tariffs(4, 9) == [{**tariff, "days": "א׳–ה׳"}]
+    assert requests(http)[-1][2]["headers"]["Cache-Control"] == "no-cache"
     http.get(TARIFFS, payload={"Status": 200, "List": [{**tariff, "ZoneID": 10}]})
     with pytest.raises(CelloError):
         await client.tariffs(4, 9)

@@ -6,12 +6,20 @@ from homeassistant.exceptions import ServiceValidationError
 
 PLAN = {vol.Required("plan_id"): str, vol.Required("revision"): str}
 CONSENT = {vol.Required("confirm"): vol.All(bool, vol.IsTrue())}
+PLACE = {
+    vol.Required("vehicle"): str,
+    vol.Required("city_id"): vol.All(int, vol.Range(min=0)),
+    vol.Required("zone_id"): vol.All(int, vol.Range(min=0)),
+}
 SCHEMAS = {
     "list_plans": {},
+    "parking_availability": {
+        **PLACE,
+        vol.Inclusive("date", "moment"): str,
+        vol.Inclusive("time", "moment"): str,
+    },
     "preview_plan": {
-        vol.Required("vehicle"): str,
-        vol.Required("city_id"): vol.All(int, vol.Range(min=0)),
-        vol.Required("zone_id"): vol.All(int, vol.Range(min=0)),
+        **PLACE,
         vol.Required("date"): str,
         vol.Required("time"): str,
         vol.Required("weekdays"): [vol.All(int, vol.Range(min=0, max=6))],
@@ -37,6 +45,8 @@ async def handle_plan(runtime, call: ServiceCall) -> dict:
     if call.service == "list_plans":
         return await planner.list_plans(owner)
     args = {k: v for k, v in call.data.items() if k != "config_entry_id"}
+    if call.service == "parking_availability":
+        return await planner.availability(owner, args)
     if call.service == "preview_plan":
         return await planner.preview(owner, args)
     if call.service == "save_plan":

@@ -17,8 +17,9 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError, 
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import AuthError, CelloClient, CelloError, ConfirmationNeeded, Locations, Parking
+from .api import ISRAEL, AuthError, CelloClient, CelloError, ConfirmationNeeded, Locations, Parking
 from .automatic import AutoParking
+from .availability import availability
 from .const import DEFAULT_WARNING, DOMAIN, POLL_SECONDS
 from .history import DailyStats
 from .hours import window
@@ -26,10 +27,32 @@ from .planner import Planner
 
 _LOGGER = logging.getLogger(__name__)
 type CelloEntry = ConfigEntry[CelloCoordinator]
+type StartTerms = tuple[datetime, float, int]
 
 
 STOP_WINDOW = 60
 OFFER_WINDOW = 90
+STALE_START = "שעות התשלום או התעריף השתנו או לא אומתו. יש לבדוק שוב את פרטי החניה לפני ההפעלה."
+
+
+def _start_terms(args: dict) -> StartTerms | None:
+    if not {"expected_close", "expected_price", "expected_tariff"}.intersection(args):
+        return None
+    try:
+        close = datetime.fromisoformat(args["expected_close"])
+        price = args["expected_price"]
+        tariff = args["expected_tariff"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ServiceValidationError(STALE_START) from exc
+    if (
+        close.tzinfo is None
+        or type(price) not in (int, float)
+        or not 0 < price < float("inf")
+        or type(tariff) is not int
+        or tariff < 0
+    ):
+        raise ServiceValidationError(STALE_START)
+    return close, price, tariff
 
 
 def _identity(p: Parking) -> tuple:
@@ -58,6 +81,7 @@ class Offer:
     message: str
     code: str | int
     deadline: float
+    expected: StartTerms | None = None
     reference: str = field(default_factory=lambda: uuid4().hex[:6].upper())
 
 
@@ -450,6 +474,23 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 },
             )
 
+    async def _check_start_terms(self, city: int, zone: int, expected: StartTerms) -> None:
+        """Recheck the approved terms after any waits, including the closing minute."""
+        try:
+            rows = await self.client.tariffs(city, zone)
+            excluded = await self.auto._calendar(datetime.now(ISRAEL).date())
+        except AuthError:
+            raise
+        except (CelloError, TimeoutError, OSError) as exc:
+            raise ServiceValidationError(STALE_START) from exc
+        current = availability(datetime.now(ISRAEL), city, zone, rows, excluded_dates=excluded)
+        if (
+            current["status"] != "open"
+            or (datetime.fromisoformat(current["closes_at"]), current["price"], current["tariff_id"])
+            != expected
+        ):
+            raise ServiceValidationError(STALE_START)
+
     async def _change_locked(
         self, action, args, vehicle, city, zone, shown, approval, user_id, guard
     ) -> dict:
@@ -495,6 +536,17 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             ):
                 raise ServiceValidationError("Automatic parking preflight failed")
 
+        expected = _start_terms(args) if action == "start_parking" else None
+        if args.get("accept_confirmation"):
+            approved = self._offer_for(user_id).expected
+            if approved is not None:
+                if expected is not None and expected != approved:
+                    raise ServiceValidationError(STALE_START)
+                expected = approved
+        if expected is not None:
+            await self._check_start_terms(city, zone, expected)
+
+        # Cancellation and expiry remain effective while the tariff request is in flight.
         code = None
         if args.get("accept_confirmation"):
             offer = self._offer_for(user_id)
@@ -520,7 +572,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self._cooldown[vehicle] = monotonic() + 60
         self._result(action, vehicle, "checking")
         try:
-            result = await self._send_and_verify(action, vehicle, city, zone, before, code, user_id)
+            result = await self._send_and_verify(action, vehicle, city, zone, before, code, user_id, expected)
         except ServiceValidationError:
             self._result(action, vehicle, "confirmation_required")
             raise
@@ -532,7 +584,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self.async_update_listeners()
         return result
 
-    async def _send_and_verify(self, action, vehicle, city, zone, before, code, user_id) -> dict:
+    async def _send_and_verify(self, action, vehicle, city, zone, before, code, user_id, expected) -> dict:
         error = None
         try:
             await self.client.change(action, vehicle, city, zone, before, code)
@@ -578,6 +630,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 str(error),
                 error.code,
                 monotonic() + OFFER_WINDOW,
+                expected=expected,
             )
             self._offer_timer = async_call_later(self.hass, OFFER_WINDOW, self._expire_offer)
             self._cooldown.pop(vehicle, None)

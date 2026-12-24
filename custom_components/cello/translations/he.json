@@ -199,6 +199,15 @@
         "accept_confirmation": {
           "name": "אישור הודעה נוספת",
           "description": "בתוך 90 שניות על אותו משתמש לקרוא את הודעת סלו ולהזין את האסמכתה בת ששת התווים בשדה text.cello_offer_reference לפני אישור הפעולה."
+        },
+        "expected_close": {
+          "name": "שעת סיום התשלום שאושרה (ISO 8601)"
+        },
+        "expected_price": {
+          "name": "תעריף שעתי שאושר בשקלים"
+        },
+        "expected_tariff": {
+          "name": "מזהה התעריף שאושר"
         }
       }
     },
@@ -309,6 +318,33 @@
         "config_entry_id": {
           "name": "חשבון",
           "description": "נדרש אם פעילים כמה חשבונות."
+        }
+      }
+    },
+    "parking_availability": {
+      "name": "בדיקת שעות תשלום",
+      "description": "הצגת שעות התשלום, הפתיחה הבאה ותזמון קיים לרכב. השאירו את התאריך והשעה ריקים לבדיקה עכשיו.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון",
+          "description": "נדרש אם פעילים כמה חשבונות."
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "city_id": {
+          "name": "מזהה עיר",
+          "description": "מזהה מספרי מתוך get_locations."
+        },
+        "zone_id": {
+          "name": "מזהה אזור",
+          "description": "מזהה מתוך get_locations לעיר הנבחרת. הקוד על השלט עשוי להיות שונה."
+        },
+        "date": {
+          "name": "תאריך התחלה בישראל"
+        },
+        "time": {
+          "name": "שעה בישראל (HH:MM)"
         }
       }
     },

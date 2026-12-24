@@ -60,7 +60,9 @@ Monitor Israeli on-street parking, choose a vehicle and zone, review tariffs and
 
 ### תזמון מראש
 
-בחרו **תזמון חניה** גם כשאין חניה פעילה. קיצורי הדרך **מחר בפתיחה** ו**בעוד שעה** ממלאים את הטופס בלבד. בחרו מועד חד־פעמי או ימי חזרה, רכב, מיקום, התראה והעדפת הארכה. **בדיקת מועד ותעריף** מציגה את המועדים ותנאי החיוב לפני האישור. [הוראות מפורטות](examples/README.md#תזמונים).
+בחרו **תזמון חניה** או **תזמון נוסף** גם כשאין חניה פעילה. כשכבר נקבעה הפעלה לרכב למחר, קיצור הדרך מציג את השעה ופותח את התזמון לעריכה. בחרו מועד חד־פעמי או ימי חזרה, רכב, מיקום, התראה והעדפת הארכה. **בדיקת מועד ותעריף** מציגה את המועדים ותנאי החיוב לפני האישור. [הוראות מפורטות](examples/README.md#תזמונים).
+
+לחיצה על **הפעלת חניה** בודקת את שעות התשלום לפי תעריף האורח ב־Cello. מחוץ לשעות התשלום הלוח מציע את הפתיחה הבאה באותו אזור, או מציג תזמון שכבר קיים באותו יום. רק אישור מפורש שומר תזמון. כשהשעות אינן ודאיות הלוח עוצר ומבקש בדיקה. תמיד בדקו את השילוט במקום. אפשר לבדוק את השעות גם באמצעות `cello.parking_availability` עם `vehicle`, `city_id` ו־`zone_id`. לבדיקת מועד אחר הוסיפו `date` ו־`time` לפי שעון ישראל.
 
 תזמון שאושר הוא הרשאה להפעלה בתשלום, לרבות בכל אחד מימי החזרה עד לביטול. הוא נשמר בשרת Home Assistant. השירותים `cello.list_plans`, `cello.preview_plan`, `cello.save_plan` ו־`cello.cancel_plan` מיועדים לשימוש ישיר מהחשבון האישי בלבד. רק מנהל עם טלפון מקושר יחיד יכול ליצור או לשנות תזמון. אישור השמירה קשור לתצוגה מקדימה חד־פעמית לחמש דקות. עריכה וביטול דורשים את מזהה התזמון וגרסתו הנוכחית.
 
@@ -93,11 +95,12 @@ Monitor Israeli on-street parking, choose a vehicle and zone, review tariffs and
 
 ## Development
 
-The test suite uses synthetic accounts and mocked parking requests. It includes a Home Assistant bootstrap test with the real configuration flow and action registry. Use Python 3.13 in a virtual environment.
+The test suite uses synthetic accounts and mocked parking requests. It includes a Home Assistant bootstrap test with the real configuration flow and action registry. Use Python 3.13 in a virtual environment and Node.js for the dashboard tests.
 
 ```sh
 python -m pip install -r requirements_dev.txt
 python -m pytest -q
+node --test tests/card.test.cjs
 ruff check custom_components scripts tests
 ```
 

@@ -3,6 +3,7 @@
 from homeassistant.components.binary_sensor import BinarySensorEntity
 
 from .entity import CelloEntity
+from .hours import window
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -37,7 +38,14 @@ class CelloBinarySensor(CelloEntity, BinarySensorEntity):
             }
         if self.key == "expiring_soon":
             return {"warning_minutes": c.warning}
-        return {"session_id": c.selected.id if c.selected else None, "vehicle": c.vehicle}
+        p = c.selected
+        # Manual extension has the same cutoff even when automatic renewal is disabled.
+        close = window(p, c.stats.rates(p)).closes if p else None
+        return {
+            "session_id": p.id if p else None,
+            "vehicle": c.vehicle,
+            "paid_until": close.isoformat() if close else None,
+        }
 
     @property
     def icon(self):

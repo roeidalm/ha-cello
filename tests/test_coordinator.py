@@ -3,7 +3,7 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError, ServiceValidationError
@@ -492,3 +492,119 @@ async def test_automatic_extension_uses_both_views_before_and_after_write(parkin
     assert result["verified"] and result["app_verified"]
     assert parking.client.active.await_count == parking.client.app_active.await_count == 2
     parking.client.change.assert_awaited_once()
+
+
+RATE = {
+    "CityID": 5,
+    "ZoneID": 12,
+    "ID": 2,
+    "TypeID": 1,
+    "DaysOfWeek": 31,
+    "CategoryTypeID": 1,
+    "HourPrice": 5.5,
+    "BeginAt": "08:00",
+    "EndAt": "12:30",
+}
+TERMS = {**CONFIRM, "expected_close": SESSION.end.isoformat(), "expected_price": 5.5, "expected_tariff": 2}
+
+
+@pytest.fixture
+def quoted(parking, monkeypatch):
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = NOW
+    monkeypatch.setattr(coordinator, "datetime", clock)
+    parking.data = []
+    parking.client.active.return_value = []
+    parking.client.app_active.return_value = []
+    parking.client.tariffs.return_value = [RATE]
+    parking.auto._calendar = AsyncMock(return_value=frozenset())
+    return parking
+
+
+async def test_quoted_start_matches_fresh_terms_and_checks_both_views_once(quoted):
+    quoted.client.active.side_effect = [[], [SESSION]]
+    quoted.client.app_active.return_value = [SESSION]
+    result = await quoted.change("start_parking", {**TERMS, "expected_close": "2026-01-08T10:30:00Z"})
+    assert result["verified"] and result["app_verified"]
+    quoted.client.tariffs.assert_awaited_once_with(5, 12)
+    quoted.client.change.assert_awaited_once_with("start_parking", CAR, 5, 12, None, None)
+    with pytest.raises(ServiceValidationError):
+        await quoted.change("start_parking", TERMS)
+    quoted.client.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {**CONFIRM, "expected_close": TERMS["expected_close"]},
+        {**CONFIRM, "expected_tariff": 2},
+        {**CONFIRM, "expected_price": 5.5},
+        {**TERMS, "expected_close": "2026-01-08T12:30:00"},
+        {**TERMS, "expected_close": "invalid"},
+        {**TERMS, "expected_price": True},
+        {**TERMS, "expected_tariff": 2.0},
+    ],
+)
+async def test_partial_or_invalid_quote_never_downgrades_to_unguarded_start(quoted, args):
+    with pytest.raises(ServiceValidationError, match="תעריף"):
+        await quoted.change("start_parking", args)
+    quoted.client.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"HourPrice": 6}, {"EndAt": "13:00"}, {"ID": 9}, {"BeginAt": "12:00"}, {"EndAt": "10:00"}],
+)
+async def test_stale_dashboard_cannot_start_with_cached_rates(quoted, changes):
+    quoted.schedules = [RATE]
+    quoted.client.tariffs.return_value = [{**RATE, **changes}]
+    with pytest.raises(ServiceValidationError, match="תעריף"):
+        await quoted.change("start_parking", TERMS)
+    quoted.client.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["holiday", "offline", "closed_during_read"])
+async def test_dashboard_guard_requires_verified_open_hours_at_send_time(quoted, failure):
+    async def calendar(day):
+        assert quoted._lock.locked()
+        if failure == "closed_during_read":
+            coordinator.datetime.now.return_value = SESSION.end
+        return {day} if failure == "holiday" else set()
+
+    quoted.auto._calendar.side_effect = calendar
+    if failure == "offline":
+        quoted.client.tariffs.side_effect = CelloError("offline")
+    with pytest.raises(ServiceValidationError, match="תעריף"):
+        await quoted.change("start_parking", TERMS)
+    quoted.client.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", ["match", "stale", "override", "cancel"])
+async def test_additional_confirmation_retains_approved_terms(quoted, change):
+    quoted.client.change.side_effect = [ConfirmationNeeded("Review offer", "remote-code"), None]
+    with pytest.raises(ServiceValidationError, match="Review offer"):
+        await quoted.change("start_parking", TERMS, user_id="owner")
+    quoted.enter_reference("owner", quoted._pending.reference)
+    if change == "match":
+        quoted.client.active.side_effect = [[], [SESSION]]
+        quoted.client.app_active.return_value = [SESSION]
+        result = await quoted.confirm_offer("owner")
+        assert result["app_verified"]
+        assert quoted.client.tariffs.await_count == 2
+        quoted.client.change.assert_awaited_with("start_parking", CAR, 5, 12, None, "remote-code")
+        return
+    if change == "cancel":
+
+        def cancel(*args):
+            quoted.cancel_offer("owner")
+            return [RATE]
+
+        quoted.client.tariffs.side_effect = cancel
+    else:
+        quoted.client.tariffs.return_value = [{**RATE, "HourPrice": 6}]
+    with pytest.raises(ServiceValidationError):
+        if change == "override":
+            await quoted.change("start_parking", {**TERMS, **ACCEPT, "expected_price": 6}, user_id="owner")
+        else:
+            await quoted.confirm_offer("owner")
+    quoted.client.change.assert_awaited_once()

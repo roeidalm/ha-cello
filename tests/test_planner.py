@@ -428,3 +428,157 @@ async def test_permission_removed_after_approval(sim, active, admin):
     await sim.run(START)
     sim.client.change.assert_not_awaited()
     assert not sim.saved
+
+
+TARGET = {"vehicle": CAR, "city_id": 7, "zone_id": 5}
+FRIDAY_OPENING = NOW.replace(hour=9) + timedelta(days=1)
+
+
+async def test_availability_current_and_future_are_read_only(sim):
+    sim.client.active.return_value = [SESSION]
+    sim.c.city_id, sim.c.zone_id, sim.c.schedules = 7, 5, [{**WEEK, "HourPrice": 99}]
+    current = await sim.engine.availability(USER, TARGET)
+    sim.client.active.assert_awaited_once()
+    sim.client.tariffs.assert_awaited_once_with(7, 5)
+    assert current["as_of"] == NOW.isoformat()
+    assert current["location"] == "עיר · מרכז"
+    assert current["status"] == "open" and current["price"] == 6
+    assert current["active"] and not current["covered"] and not current["scheduled_morning"]
+    assert current["existing"] is None
+    before = await sim.engine.availability(USER, {**TARGET, "date": "2030-02-08", "time": "06:45"})
+    assert before["as_of"] == "2030-02-08T06:45:00+02:00"
+    assert before["next_at"] == FRIDAY_OPENING.isoformat() and before["status"] == "before"
+    assert before["active"]  # A hypothetical date does not project future parking sessions.
+    assert not sim.engine._previews and not sim.writes and not sim.saved
+    sim.store.async_save.assert_not_awaited()
+    sim.c.async_refresh.assert_not_awaited()
+    sim.client.change.assert_not_awaited()
+    sim.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"vehicle": "absent"},
+        {"city_id": 3},
+        {"zone_id": 9},
+        {"zone_id": True},
+        {"date": "2030-02-08"},
+        {"time": "07:30"},
+        {"date": "20300208", "time": "07:30"},
+        {"date": "2030-02-08", "time": "07:30:00"},
+        {"date": "2030-02-08", "time": "24:00"},
+        {"date": "2030-02-08", "time": "opening"},
+        {"date": "2030-03-29", "time": "02:30"},
+        {"date": "2030-10-27", "time": "01:30"},
+    ],
+)
+async def test_availability_requires_valid_target_and_strict_israeli_wall_time(sim, override):
+    with pytest.raises(ServiceValidationError):
+        await sim.engine.availability(USER, {**TARGET, **override})
+    sim.client.tariffs.assert_not_awaited()
+    sim.client.change.assert_not_awaited()
+
+
+async def test_availability_rejects_missing_owner_no_preview_or_notifications(sim):
+    with pytest.raises(ServiceValidationError):
+        await sim.engine.availability(None, TARGET)
+    assert not sim.engine._previews
+    sim.send.assert_not_awaited()
+    sim.client.change.assert_not_awaited()
+
+
+async def test_availability_uses_projected_weekly_time_and_prioritizes_same_opening(sim):
+    chosen = await sim.schedule(weekdays=[4, 5], time="14:15")
+    assert chosen["next_at"] == START.isoformat()
+    result = await sim.engine.availability(USER, TARGET)
+    assert result["covered"] and not result["exact_match"]
+    assert result["existing"] == chosen
+    assert result["existing_at"] == (START + timedelta(days=1)).isoformat()
+    preferred = await sim.schedule(time="opening", date="2030-02-08")
+    result = await sim.engine.availability(USER, TARGET)
+    assert result["covered"] and result["exact_match"]
+    assert result["existing"] == preferred
+    assert result["existing_at"] == result["next_at"] == FRIDAY_OPENING.isoformat()
+    assert not result["scheduled_morning"]
+    # A different account sees only the boolean needed to prevent duplicate starts.
+    other = await sim.engine.availability("other", TARGET)
+    assert other["covered"] and not other["exact_match"]
+    assert other["existing"] is other["existing_at"] is None
+    assert preferred["plan_id"] not in repr(other)
+    # The next selected weekday may be earlier than the recurrence start.
+    past = await sim.engine.availability(USER, {**TARGET, "date": "2030-02-01", "time": "08:00"})
+    assert not past["covered"] and past["existing"] is None
+    sim.client.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "status,owner,expected,owned",
+    [
+        ("offer", USER, False, False),
+        ("scheduled", USER, True, True),
+        ("scheduled", "other", True, False),
+        ("monitoring", USER, False, False),
+    ],
+)
+async def test_availability_only_approved_automatic_starts_count(sim, status, owner, expected, owned):
+    sim.c.auto.state = {
+        "status": status,
+        "owner": owner,
+        "vehicle": CAR,
+        "phone": "app",
+        "tomorrow_at": FRIDAY_OPENING.isoformat(),
+        "city": 7,
+        "zone": 5,
+    }
+    result = await sim.engine.availability(USER, TARGET)
+    assert result["covered"] == expected and result["scheduled_morning"] == owned
+    assert result["existing"] is None and result["exact_match"] == owned
+    assert result["existing_at"] == (FRIDAY_OPENING.isoformat() if owned else None)
+    sim.c.auto.state["vehicle"] = "other"
+    assert not (await sim.engine.availability(USER, TARGET))["covered"]
+    sim.client.change.assert_not_awaited()
+
+
+async def test_availability_after_hours_reports_holiday_deferral_and_hides_unrelated_plan(sim):
+    await sim.schedule(time="opening", date="2030-02-08")
+    sim.c.auto._calendar.return_value = {FRIDAY_OPENING.date()}
+    result = await sim.engine.availability(USER, {**TARGET, "date": "2030-02-07", "time": "19:00"})
+    assert result["status"] == "after"
+    assert result["next_at"] == (NOW.replace(hour=8) + timedelta(days=3)).isoformat()
+    assert result["existing"] is None and not result["covered"]
+    sim.client.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("endpoint", ["active", "tariffs"])
+async def test_availability_does_not_fall_back_to_stale_data_after_error(sim, endpoint):
+    sim.c.city_id, sim.c.zone_id, sim.c.schedules = 7, 5, [WEEK, FRIDAY]
+    getattr(sim.client, endpoint).side_effect = CelloError("offline")
+    with pytest.raises(ServiceValidationError):
+        await sim.engine.availability(USER, TARGET)
+    assert not sim.engine._previews and not sim.writes
+    sim.client.change.assert_not_awaited()
+    sim.c.async_refresh.assert_not_awaited()
+
+
+async def test_availability_different_zone_on_same_day_hides_duplicate_shortcut(sim):
+    p = await sim.schedule(date="2030-02-08", time="10:15")
+    sim.c.locations[7][1][6] = "החוף"
+    sim.client.tariffs.return_value = [{**row, "ZoneID": 6} for row in (WEEK, FRIDAY)]
+    info = await sim.engine.availability(USER, {**TARGET, "zone_id": 6})
+    assert info["location"] == "עיר · החוף"
+    assert info["covered"] and not info["exact_match"]
+    assert info["existing"] == p and info["existing_at"] == p["next_at"]
+    assert info["next_at"] == FRIDAY_OPENING.isoformat()
+    sim.client.tariffs.assert_awaited_with(7, 6)
+    assert sim.c.city_id is None and sim.c.zone_id is None
+    sim.client.change.assert_not_awaited()
+
+
+async def test_availability_without_an_opening_returns_unknown_and_does_not_claim_coverage(sim):
+    await sim.schedule(date="2030-02-08", time="opening")
+    sim.client.tariffs.return_value = []
+    info = await sim.engine.availability(USER, TARGET)
+    assert info["status"] == "unknown" and info["next_at"] is None
+    assert not info["covered"] and info["existing"] is None
+    sim.client.change.assert_not_awaited()

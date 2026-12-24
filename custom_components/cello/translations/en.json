@@ -199,6 +199,15 @@
         "accept_confirmation": {
           "name": "Accept additional prompt",
           "description": "Within 90 seconds, the same user must review Cello’s message and enter the six-character reference in text.cello_offer_reference before accepting this action."
+        },
+        "expected_close": {
+          "name": "Reviewed end of paid hours (ISO 8601)"
+        },
+        "expected_price": {
+          "name": "Reviewed hourly rate in ILS"
+        },
+        "expected_tariff": {
+          "name": "Reviewed tariff ID"
         }
       }
     },
@@ -309,6 +318,33 @@
         "config_entry_id": {
           "name": "Account",
           "description": "Required if several accounts are loaded."
+        }
+      }
+    },
+    "parking_availability": {
+      "name": "Check paid parking hours",
+      "description": "Check rates, the next opening and existing schedules for the vehicle. Omit both date and time for now.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "vehicle": {
+          "name": "Vehicle registration"
+        },
+        "city_id": {
+          "name": "City ID",
+          "description": "Use get_locations to find the numeric city ID."
+        },
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Use a zone ID from get_locations for this city, not the street sign code."
+        },
+        "date": {
+          "name": "Start date in Israel"
+        },
+        "time": {
+          "name": "Local time in Israel (HH:MM)"
         }
       }
     },

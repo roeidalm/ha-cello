@@ -274,7 +274,9 @@ class CelloClient:
         return result
 
     async def tariffs(self, city_id: int, zone_id: int) -> list[dict]:
-        doc = await self._request("Info/GetTariffs", params={"cityId": city_id, "zoneId": zone_id})
+        doc = await self._request(
+            "Info/GetTariffs", fresh=True, params={"cityId": city_id, "zoneId": zone_id}
+        )
         schedules = _rows(doc, "List")
         for row in schedules:
             if row.get("CityID") != city_id or row.get("ZoneID") != zone_id:

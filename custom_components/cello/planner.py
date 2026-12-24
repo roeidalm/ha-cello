@@ -17,6 +17,7 @@ from homeassistant.helpers.storage import Store
 
 from .api import ISRAEL, CelloError
 from .automatic import DASHBOARD, GRACE
+from .availability import availability as check_availability
 from .hours import _clock
 from .plan_rates import Quote, quote
 
@@ -68,6 +69,27 @@ def _rate(p: dict, day: date) -> dict:
 
 def _slot(p: dict, rate: dict) -> str:
     return rate["opens"] if p["time"] == "opening" else p["time"]
+
+
+def _occurrence(p: dict, day: date) -> datetime | None:
+    """Project a saved occurrence without moving a previously skipped start back into scope."""
+    first = _at(p)
+    if day == first.date():
+        return first
+    if day < first.date() or day.isoweekday() % 7 not in p["weekdays"]:
+        return None
+    return _clock(day, _slot(p, _rate(p, day)))
+
+
+def _requested_at(args: dict) -> datetime | None:
+    if "date" not in args and "time" not in args:
+        return None
+    day = date.fromisoformat(args["date"])
+    clock = args["time"]
+    at = _clock(day, clock)
+    if day.isoformat() != args["date"] or not at or len(clock) != 5:
+        raise ServiceValidationError("יש לבחור תאריך מלא ושעה תקינה לפי שעון ישראל.")
+    return at
 
 
 def _overlap(a: dict, b: dict) -> bool:
@@ -164,6 +186,75 @@ class Planner:
                 _public(p) for p in sorted(self._plans.values(), key=_at) if user_id and p["owner"] == user_id
             ]
         }
+
+    async def availability(self, user_id: str, args: dict) -> dict:
+        """Report paid hours and collisions without arming a plan, preview or notification."""
+        if not user_id:
+            raise ServiceValidationError("נדרשת כניסה אישית.")
+        car, city, zone = (args.get(k) for k in ("vehicle", "city_id", "zone_id"))
+        if (
+            car not in self.c.vehicles
+            or type(city) is not int
+            or type(zone) is not int
+            or city not in self.c.locations
+            or zone not in self.c.locations[city][1]
+        ):
+            raise ServiceValidationError("יש לבחור רכב, עיר ואזור תקינים.")
+        location = f"{self.c.locations[city][0]} · {self.c.locations[city][1][zone]}"
+        try:
+            requested = _requested_at(args)
+            # Read both directly: refreshing the coordinator would also wake its automations.
+            sessions, rows = await asyncio.gather(self.c.client.active(), self.c.client.tariffs(city, zone))
+            now = requested or _now().astimezone(ISRAEL)
+            excluded = await self.c.auto._calendar(now.date())
+            result = check_availability(now, city, zone, rows, excluded_dates=excluded)
+        except (CelloError, TimeoutError, OSError) as err:
+            raise ServiceValidationError("לא ניתן לאמת את מצב הרכב ואת שעות התשלום מול Cello.") from err
+        except (KeyError, ValueError, TypeError, OverflowError) as err:
+            raise ServiceValidationError("יש לבחור תאריך מלא ושעה תקינה לפי שעון ישראל.") from err
+        result.update(
+            as_of=now.isoformat(),
+            location=location,
+            active=any(s.vehicle == car for s in sessions),
+            covered=False,
+            existing=None,
+            existing_at=None,
+            exact_match=False,
+            scheduled_morning=False,
+        )
+        if not result.get("next_at"):
+            return result
+        # A separate start for the same car that day supersedes the morning shortcut.
+        # Only the owner may inspect the time, location, revision or kind of prior approval.
+        opening = datetime.fromisoformat(result["next_at"]).astimezone(ISRAEL)
+        day = opening.date()
+        auto = self.c.auto
+        if auto.status == "scheduled" and auto.state.get("vehicle") == car:
+            morning = auto._time("tomorrow_at")
+            if morning.date() == day:
+                result["covered"] = True
+                if auto.state.get("owner") == user_id:
+                    result.update(
+                        scheduled_morning=True,
+                        existing_at=morning.isoformat(),
+                        exact_match=(auto.state.get("city"), auto.state.get("zone"), morning)
+                        == (city, zone, opening),
+                    )
+        best = None
+        for plan in self._plans.values():
+            if plan["vehicle"] != car or not (at := _occurrence(plan, day)):
+                continue
+            result["covered"] = True
+            if plan["owner"] != user_id:
+                continue
+            same = (plan["city_id"], plan["zone_id"]) == (city, zone)
+            priority = (not same, at != opening, at)
+            if best is None or priority < best:
+                best = priority
+                result.update(
+                    existing=_public(plan), existing_at=at.isoformat(), exact_match=same and at == opening
+                )
+        return result
 
     def _owned(self, owner: str, args: dict) -> dict:
         p = self._plans.get(args.get("plan_id"))

@@ -109,6 +109,8 @@ async def test_setup_and_services(tmp_path):
         assert state("button.cello_schedule_tomorrow") == "unavailable"
         assert state("sensor.cello_active_vehicle") == VEHICLE
         assert state("binary_sensor.cello_parking_active") == "on"
+        parking = hass.states.get("binary_sensor.cello_parking_active")
+        assert parking.attributes["paid_until"] == NOW.replace(hour=18).isoformat()
         assert state("binary_sensor.cello_expiring_soon") == "on"
         assert state("sensor.cello_parking_ends") == "2026-01-15T10:12:00+00:00"
         assert "7.0" in state("sensor.cello_tariff")
@@ -317,6 +319,19 @@ async def _check_planner(hass, entry, client, owner, action):
             await action("preview_plan", context=child, **fields)
         with pytest.raises(ServiceValidationError):
             await action("preview_plan", context=other, **fields)
+        query = {key: fields[key] for key in ("vehicle", "city_id", "zone_id", "date", "time")}
+        with pytest.raises(ServiceValidationError):
+            await action("parking_availability", context=child, **query)
+        with pytest.raises(vol.Invalid):
+            await action(
+                "parking_availability", context=owner, **{k: v for k, v in query.items() if k != "time"}
+            )
+        open_hours = await action("parking_availability", context=owner, **query)
+        assert open_hours["status"] == "open" and not open_hours["active"]
+        evening = {**query, "date": (sunday - timedelta(days=1)).isoformat(), "time": "21:00"}
+        closed = await action("parking_availability", context=owner, **evening)
+        assert closed["status"] == "closed" and not closed["covered"]
+        assert closed["next_at"] == start.replace(hour=8, minute=0).isoformat()
         single = await action("preview_plan", context=owner, **fields)
         assert single["next_at"] == start.isoformat()
         assert single["price"] == 7 and single["weekdays"] == []
@@ -341,6 +356,9 @@ async def _check_planner(hass, entry, client, owner, action):
         [current] = edited["plans"]
         assert current["plan_id"] == saved["plan_id"] and current["revision"] != saved["revision"]
         assert current["weekdays"] == [0, 2, 4] and current["auto_extend"] is True
+        existing = await action("parking_availability", context=owner, **evening)
+        assert existing["covered"] and existing["exact_match"] and existing["existing"] == current
+        client.change.assert_not_awaited()
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
         assert await action("list_plans", context=owner) == edited
