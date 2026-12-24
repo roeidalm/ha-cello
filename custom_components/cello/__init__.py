@@ -16,7 +16,7 @@ from .catalog import CatalogError, fetch_catalog
 from .const import DOMAIN
 from .coordinator import CelloCoordinator, CelloEntry
 
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.SELECT, Platform.BUTTON]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.SELECT, Platform.BUTTON, Platform.TEXT]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 ACCOUNT = {vol.Optional("config_entry_id"): str}
 LOCATION = {vol.Optional("city_id"): cv.positive_int, vol.Optional("zone_id"): cv.positive_int}
@@ -85,7 +85,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             if call.context.parent_id:
                 raise ServiceValidationError("Open the Cello dashboard to request a stop")
             return runtime.request_stop(dict(data), call.context.user_id)
-        return await runtime.change(call.service, dict(data))
+        user_id = None if call.context.parent_id else call.context.user_id
+        return await runtime.change(call.service, dict(data), user_id=user_id)
 
     for name, schema in {
         "start_parking": {**MUTATION, **LOCATION, **ACCEPT},

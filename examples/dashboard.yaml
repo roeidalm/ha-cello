@@ -76,6 +76,9 @@ views:
               - condition: state
                 entity: binary_sensor.cello_stop_pending
                 state: "off"
+              - condition: state
+                entity: button.cello_review_offer
+                state: "unavailable"
             card:
               type: horizontal-stack
               cards:
@@ -146,6 +149,55 @@ views:
                         perform_action: button.press
                         target:
                           entity_id: button.cello_cancel_stop
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: button.cello_review_offer
+                state_not: "unavailable"
+            card:
+              type: vertical-stack
+              cards:
+                - type: markdown
+                  title: Cello מבקשת אישור נוסף להפעלה או להארכה
+                  content: |-
+                    למשתמש שיזם את הפעולה יש **90 שניות** לקרוא ולאשר את ההצעה.
+
+                    לחצו על **קריאת ההודעה** ובדקו את התנאים והמחיר. הקלידו ידנית את ששת התווים של האסמכתה המקומית שמופיעה עם ההודעה. אין להזין קוד SMS.
+                - type: entities
+                  show_header_toggle: false
+                  entities:
+                    - entity: button.cello_review_offer
+                      name: קריאת ההודעה
+                    - entity: text.cello_offer_reference
+                      name: אסמכתה מקומית
+                - type: conditional
+                  conditions:
+                    - condition: state
+                      entity: button.cello_confirm_offer
+                      state_not: "unavailable"
+                  card:
+                    type: button
+                    name: אישור ההצעה
+                    icon: mdi:check-circle-outline
+                    icon_height: 36px
+                    tap_action:
+                      action: perform-action
+                      perform_action: button.press
+                      target:
+                        entity_id: button.cello_confirm_offer
+                      confirmation:
+                        text: לאשר את ההפעלה או ההארכה בתנאים שקראתם בהודעת Cello? האישור עשוי לגרור חיוב נוסף.
+                        confirm_text: אישור וביצוע
+                        dismiss_text: חזרה לבדיקה
+                - type: button
+                  name: דחיית ההצעה
+                  icon: mdi:close-circle-outline
+                  icon_height: 36px
+                  tap_action:
+                    action: perform-action
+                    perform_action: button.press
+                    target:
+                      entity_id: button.cello_cancel_offer
       - type: vertical-stack
         cards:
           - type: entities
@@ -183,6 +235,9 @@ views:
               - condition: state
                 entity: binary_sensor.cello_stop_pending
                 state: "off"
+              - condition: state
+                entity: button.cello_review_offer
+                state: "unavailable"
               - condition: state
                 entity: select.cello_vehicle
                 state_not: ["unknown", "unavailable"]

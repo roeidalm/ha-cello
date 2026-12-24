@@ -113,6 +113,11 @@
         "name": "Zone"
       }
     },
+    "text": {
+      "offer_reference": {
+        "name": "Offer reference"
+      }
+    },
     "button": {
       "refresh": {
         "name": "Refresh"
@@ -122,6 +127,15 @@
       },
       "cancel_stop": {
         "name": "Cancel stop"
+      },
+      "review_offer": {
+        "name": "Review offer"
+      },
+      "confirm_offer": {
+        "name": "Confirm offer"
+      },
+      "cancel_offer": {
+        "name": "Cancel offer"
       }
     }
   },
@@ -152,7 +166,7 @@
         },
         "accept_confirmation": {
           "name": "Accept additional prompt",
-          "description": "Only after reviewing the Cello prompt for the same action in the last 90 seconds."
+          "description": "Within 90 seconds, the same user must review Cello’s message and enter the six-character reference in text.cello_offer_reference before accepting this action."
         }
       }
     },
@@ -178,7 +192,7 @@
         },
         "accept_confirmation": {
           "name": "Accept additional prompt",
-          "description": "Only after reviewing the Cello prompt for the same action in the last 90 seconds."
+          "description": "Within 90 seconds, the same user must review Cello’s message and enter the six-character reference in text.cello_offer_reference before accepting this action."
         }
       }
     },

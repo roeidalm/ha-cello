@@ -13,7 +13,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 
-from custom_components.cello.api import ISRAEL, CelloClient, Parking
+from custom_components.cello.api import ISRAEL, CelloClient, ConfirmationNeeded, Parking
 
 ROOT = Path(__file__).resolve().parents[1]
 VEHICLE = "00123456"
@@ -160,6 +160,49 @@ async def test_setup_and_services(tmp_path):
             await entry.runtime_data.confirm_stop(user.id)
         assert state("binary_sensor.cello_parking_active") == "off"
         assert state("sensor.cello_minutes_remaining") == "unknown"
+        await choose("zone", "חוף [2]")
+        client.active.side_effect = [[], [], [], [PARKED]]
+        client.app_active.side_effect = [[], [PARKED]]
+        client.change.side_effect = [ConfirmationNeeded("Synthetic offer", "private-code"), None]
+        with pytest.raises(ServiceValidationError, match="Synthetic offer"):
+            await action("start_parking", confirm=True, context=Context(user_id=user.id))
+        assert state("sensor.cello_last_verification") == "confirmation_required"
+        assert state("button.cello_review_offer") != "unavailable"
+        assert state("button.cello_confirm_offer") == "unavailable"
+        reference = entry.runtime_data._pending.reference
+
+        async def offer_button(name):
+            await hass.services.async_call(
+                "button",
+                "press",
+                {"entity_id": f"button.cello_{name}_offer"},
+                blocking=True,
+                context=Context(user_id=user.id),
+            )
+
+        with pytest.raises(ServiceValidationError, match=reference) as prompt:
+            await offer_button("review")
+        assert "private-code" not in str(prompt.value)
+        for entity in hass.states.async_all():
+            assert "private-code" not in str(entity)
+            assert "Synthetic offer" not in str(entity)
+        field = "text.cello_offer_reference"
+        await hass.services.async_call(
+            "text",
+            "set_value",
+            {"entity_id": field, "value": reference},
+            blocking=True,
+            context=Context(user_id=user.id),
+        )
+        assert state(field) == ""
+        assert client.change.await_count == 2
+        assert state("button.cello_confirm_offer") != "unavailable"
+        await offer_button("confirm")
+        assert state("sensor.cello_last_verification") == "verified"
+        assert state("binary_sensor.cello_parking_active") == "on"
+        assert state(field) == "unavailable"
+        client.change.assert_awaited_with("start_parking", VEHICLE, 4, 2, None, "private-code")
+        assert client.app_active.await_count == 3
         assert await hass.config_entries.async_unload(entry.entry_id)
         assert entry.state is ConfigEntryState.NOT_LOADED
         with pytest.raises(ServiceValidationError):

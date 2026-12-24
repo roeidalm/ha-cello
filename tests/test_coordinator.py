@@ -32,6 +32,7 @@ APPROVAL = coordinator.StopRequest(SESSION, "testuser", float("inf"), NOW)
 @pytest.fixture
 def parking(monkeypatch):
     monkeypatch.setattr(coordinator, "persistent_notification", Mock())
+    monkeypatch.setattr(coordinator, "async_call_later", Mock())
     client = Mock(spec=CelloClient)
     client.active.return_value = [SESSION]
     client.app_active.return_value = [SESSION]
@@ -103,6 +104,22 @@ async def test_extend_uses_actual_location_and_blocks_double_tap(parking):
     parking.client.app_active.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    "replacement",
+    [replace(EXTENDED, id=988), replace(EXTENDED, start=SESSION.start + timedelta(minutes=1))],
+    ids=["different-session", "different-start"],
+)
+async def test_two_reads_of_a_replacement_do_not_verify_an_extension(parking, replacement):
+    parking.client.active.side_effect = [[SESSION], [replacement]]
+    parking.client.app_active.return_value = [replacement]
+    with pytest.raises(HomeAssistantError):
+        await parking.change("extend_parking", CONFIRM)
+    assert parking.last_result["status"] == "unverified"
+    assert parking.client.active.await_count == 2
+    parking.client.app_active.assert_awaited_once()
+    parking.client.change.assert_awaited_once()
+
+
 async def test_in_flight_write_rejected_and_stop_verified(parking):
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -161,40 +178,177 @@ async def test_server_confirmation_is_one_use_and_bound_to_action_vehicle_and_pl
     monkeypatch.setattr(coordinator, "monotonic", lambda: now)
     parking.data = []
     parking.client.active.return_value = []
+    parking.client.app_active.return_value = []
     parking.client.change.side_effect = [ConfirmationNeeded("Review offer", "test-code"), None]
     with pytest.raises(ServiceValidationError, match="Review offer") as exc:
-        await parking.change("start_parking", CONFIRM)
+        await parking.change("start_parking", CONFIRM, user_id="owner")
     assert "test-code" not in str(exc.value)
+    assert parking.last_result["status"] == "confirmation_required"
+    assert parking.client.active.await_count == 2
+    parking.client.app_active.assert_awaited_once()
+    parking.enter_reference("owner", parking._pending.reference)
     for args in ({"vehicle": OTHER}, {"city_id": 5, "zone_id": 13}):
         with pytest.raises(ServiceValidationError):
-            await parking.change("start_parking", {**ACCEPT, **args})
+            await parking.change("start_parking", {**ACCEPT, **args}, user_id="owner")
     parking.client.change.assert_awaited_once_with("start_parking", CAR, 5, 12, None, None)
-    parking.client.app_active.assert_not_awaited()
     parking.client.active.side_effect = [[], [SESSION]]
-    result = await parking.change("start_parking", ACCEPT)
+    parking.client.app_active.return_value = [SESSION]
+    result = await parking.change("start_parking", ACCEPT, user_id="owner")
     assert result["verified"] and result["app_verified"] and result["parking"] == SESSION.summary()
-    parking.client.app_active.assert_awaited_once()
+    assert parking.client.app_active.await_count == 2
     parking.client.change.assert_awaited_with("start_parking", CAR, 5, 12, None, "test-code")
     # The same code cannot be reused after the duplicate guard expires but before its own deadline.
     now += 61
     parking.data = []
     parking.client.active.side_effect = None
     with pytest.raises(ServiceValidationError):
-        await parking.change("start_parking", ACCEPT)
+        await parking.change("start_parking", ACCEPT, user_id="owner")
     assert parking.client.change.await_count == 2
+
+
+async def _extension_offer(parking):
+    parking.client.change.side_effect = [ConfirmationNeeded("Review offer", "remote-code"), None]
+    with pytest.raises(ServiceValidationError, match="Review offer") as exc:
+        await parking.change("extend_parking", CONFIRM, user_id="owner")
+    assert "remote-code" not in str(exc.value)
+    assert "remote-code" not in repr(parking.last_result)
+    assert "Review offer" not in repr(parking.last_result)
+    assert len(parking._pending.reference) == 6
+    assert parking._pending.reference in str(exc.value)
+    assert parking.offer_active and not parking.offer_ready
+    assert parking.client.active.await_count == 2
+    parking.client.app_active.assert_awaited_once()
+    return parking._pending.reference
+
+
+async def test_automation_cannot_obtain_an_offer_or_replay_its_code(parking):
+    parking.client.change.side_effect = ConfirmationNeeded("Review offer", "remote-code")
+    with pytest.raises(HomeAssistantError) as exc:
+        await parking.change("extend_parking", CONFIRM, user_id=None)
+    assert parking._pending is None
+    assert "remote-code" not in str(exc.value)
+    assert "Review offer" not in str(exc.value)
+    with pytest.raises(ServiceValidationError):
+        await parking.change("extend_parking", ACCEPT, user_id=None)
+    parking.client.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize("other_user", [None, "another-user"])
+async def test_offer_is_bound_to_originating_user_even_after_correct_input(parking, other_user):
+    reference = await _extension_offer(parking)
+    with pytest.raises(ServiceValidationError) as denied:
+        parking.review_offer(other_user)
+    assert all(value not in str(denied.value) for value in ("Review offer", reference, "remote-code"))
+    with pytest.raises(ServiceValidationError):
+        parking.enter_reference(other_user, reference)
+    with pytest.raises(ServiceValidationError):
+        parking.cancel_offer(other_user)
+    parking.enter_reference("owner", reference)
+    with pytest.raises(ServiceValidationError):
+        await parking.confirm_offer(other_user)
+    with pytest.raises(ServiceValidationError):
+        await parking.change("extend_parking", ACCEPT, user_id=other_user)
+    parking.client.change.assert_awaited_once()
+
+
+async def test_exact_reference_required_before_manual_offer_approval(parking):
+    reference = await _extension_offer(parking)
+    with pytest.raises(ServiceValidationError, match="Review offer") as review:
+        parking.review_offer("owner")
+    assert reference in str(review.value) and "remote-code" not in str(review.value)
+    assert not parking.offer_ready
+    with pytest.raises(ServiceValidationError):
+        await parking.change("extend_parking", ACCEPT, user_id="owner")
+    incorrect = ("0" if reference[0] != "0" else "1") + reference[1:]
+    with pytest.raises(ServiceValidationError):
+        parking.enter_reference("owner", incorrect)
+    assert not parking.offer_ready
+    with pytest.raises(ServiceValidationError):
+        await parking.confirm_offer("owner")
+    parking.client.change.assert_awaited_once()
+    parking.enter_reference("owner", reference)
+    assert parking.offer_ready
+    parking.client.active.side_effect = [[SESSION], [EXTENDED]]
+    parking.client.app_active.return_value = [EXTENDED]
+    result = await parking.confirm_offer("owner")
+    assert result["verified"] and result["app_verified"]
+    assert "remote-code" not in repr(result)
+    assert "remote-code" not in repr(parking.hass.bus.async_fire.call_args_list)
+    assert parking._pending is None
+    parking.client.change.assert_awaited_with("extend_parking", CAR, 5, 12, SESSION, "remote-code")
+    assert parking.client.change.await_count == 2
+
+
+async def test_offer_timer_discards_private_prompt_and_reference_without_action(parking):
+    reference = await _extension_offer(parking)
+    parking.enter_reference("owner", reference)
+    _, seconds, expire = coordinator.async_call_later.call_args.args
+    assert seconds == 90
+    expire(NOW)
+    assert parking._pending is None and not parking.offer_ready
+    assert parking.last_result.get("status") != "confirmation_required"
+    with pytest.raises(ServiceValidationError):
+        parking.review_offer("owner")
+    with pytest.raises(ServiceValidationError):
+        await parking.confirm_offer("owner")
+    parking.client.change.assert_awaited_once()
+
+
+async def test_cancel_local_offer_clears_entered_reference_without_a_second_write(parking):
+    reference = await _extension_offer(parking)
+    parking.enter_reference("owner", reference)
+    parking.cancel_offer("owner")
+    assert parking._pending is None
+    coordinator.async_call_later.return_value.assert_called_once_with()
+    with pytest.raises(ServiceValidationError):
+        await parking.confirm_offer("owner")
+    parking.client.change.assert_awaited_once()
 
 
 async def test_decline_mismatched_or_expired_confirmation(parking, monkeypatch):
     now = 1000
     monkeypatch.setattr(coordinator, "monotonic", lambda: now)
-    parking.client.change.side_effect = ConfirmationNeeded("Review offer", 42)
-    with pytest.raises(ServiceValidationError, match="Review offer"):
-        await parking.change("extend_parking", CONFIRM)
+    reference = await _extension_offer(parking)
+    parking.enter_reference("owner", reference)
     with pytest.raises(ServiceValidationError):
-        await parking.change("stop_parking", ACCEPT, approval=APPROVAL)
+        await parking.change("stop_parking", ACCEPT, approval=APPROVAL, user_id="owner")
     now += 91
     with pytest.raises(ServiceValidationError):
-        await parking.change("extend_parking", ACCEPT)
+        await parking.change("extend_parking", ACCEPT, user_id="owner")
+    parking.client.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize("change", ["vehicle", "zone", "session"])
+async def test_selection_or_session_change_invalidates_offer(parking, change):
+    reference = await _extension_offer(parking)
+    parking.enter_reference("owner", reference)
+    if change == "session":
+        parking.client.active.return_value = [replace(SESSION, id=988)]
+        parking.data = await parking._async_update_data()
+    else:
+        await parking.choose(change, OTHER if change == "vehicle" else 13)
+    assert parking._pending is None
+    with pytest.raises(ServiceValidationError):
+        await parking.confirm_offer("owner")
+    parking.client.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("after", "app_after"),
+    [(EXTENDED, SESSION), (SESSION, EXTENDED), (EXTENDED, EXTENDED)],
+    ids=["session-view-changed", "app-view-changed", "both-views-changed"],
+)
+async def test_confirmation_not_offered_if_parking_changed_during_request(parking, after, app_after):
+    parking.client.change.side_effect = ConfirmationNeeded("Review offer", 42)
+    parking.client.active.side_effect = [[SESSION], [after]]
+    parking.client.app_active.return_value = [app_after]
+    with pytest.raises(HomeAssistantError) as exc:
+        await parking.change("extend_parking", CONFIRM, user_id="owner")
+    assert not isinstance(exc.value, ServiceValidationError)
+    assert parking.last_result["status"] == "unverified"
+    assert parking._pending is None
+    assert parking.client.active.await_count == 2
+    parking.client.app_active.assert_awaited_once()
     parking.client.change.assert_awaited_once()
 
 
