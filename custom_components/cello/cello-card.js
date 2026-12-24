@@ -607,7 +607,8 @@ class CelloParkingCard extends HTMLElement {
     if (!d.vehicle || d.city_id === "" || d.zone_id === "") throw Error("יש לבחור רכב, עיר ואזור חניה.");
     return { vehicle: d.vehicle, city_id: +d.city_id, zone_id: +d.zone_id };
   }
-  async preview() {
+  // Lovelace sets element.preview to a boolean, including on normal cards.
+  async reviewSchedule() {
     const d = this.draft;
     const data = this.validatePlace();
     if (!d.date || !d.time) throw Error("יש לבחור תאריך ושעה.");
@@ -709,7 +710,7 @@ class CelloParkingCard extends HTMLElement {
         return;
       }
       case "preview":
-        return this.preview();
+        return this.reviewSchedule();
       case "save":
         return this.commit(
           "save_plan",

@@ -47,7 +47,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         url = "/cello-static/cello-card.js"
         path = Path(__file__).with_name("cello-card.js")
         await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), False)])
-        add_extra_js_url(hass, f"{url}?v=0.3.0")
+        add_extra_js_url(hass, f"{url}?v=0.3.1")
 
     def coordinator(call: ServiceCall) -> CelloCoordinator:
         entries = [
