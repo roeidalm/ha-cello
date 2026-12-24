@@ -1,0 +1,490 @@
+"""Advance an offline HA clock and test decisions without sending notifications or payments."""
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+
+from custom_components.cello import automatic
+from custom_components.cello.api import ISRAEL, CelloClient, CelloError, Parking
+from custom_components.cello.automatic import AutoParking
+
+OWNER = "owner"
+CAR = "00000001"
+PHONE = "mobile_app_test_phone"
+MINUTE = timedelta(minutes=1)
+NOON = datetime(2030, 2, 7, 12, tzinfo=ISRAEL)
+END = NOON.replace(hour=15)
+PROMPT = END - 30 * MINUTE
+EXTEND = END - 5 * MINUTE
+CLOSE = NOON.replace(hour=18)
+MORNING = NOON.replace(hour=9) + timedelta(days=1)
+SESSION = Parking(41, CAR, 7, 5, "אזור בדיקה", NOON, END, NOON, 18.0, 13)
+FINAL = replace(SESSION, end=CLOSE)
+TOMORROW = replace(SESSION, id=42, tariff_id=14, start=MORNING, end=MORNING + 180 * MINUTE)
+WEEK = dict(
+    CityID=7,
+    ZoneID=5,
+    TypeID=1,
+    CategoryTypeID=4,
+    ID=13,
+    DaysOfWeek=31,
+    BeginAt="07:30",
+    EndAt="18:00",
+    HourPrice=6.0,
+    ParkingMaxTime=180,
+)
+FRIDAY = {**WEEK, "ID": 14, "DaysOfWeek": 32, "BeginAt": "09:00", "EndAt": "15:30", "HourPrice": 4.5}
+
+
+class Simulation:
+    def __init__(self, monkeypatch):
+        self.now = NOON
+        self.saved = {}
+        self.writes = []
+        self.before_send = lambda row: row
+        self.reply = {"verified": True, "app_verified": True}
+        self.notifications = Mock()
+        self.timer = Mock()
+        self.store = Mock(
+            async_load=AsyncMock(side_effect=lambda: self.saved.copy()),
+            async_save=AsyncMock(side_effect=self.save),
+        )
+        monkeypatch.setattr(automatic, "Store", Mock(return_value=self.store))
+        monkeypatch.setattr(automatic, "async_at_started", Mock())
+        monkeypatch.setattr(automatic, "_now", lambda: self.now)
+        monkeypatch.setattr(automatic, "async_track_point_in_utc_time", self.timer)
+        monkeypatch.setattr(automatic, "persistent_notification", self.notifications)
+        self.c = Mock(
+            vehicle=CAR,
+            vehicles=[CAR],
+            data=[],
+            last_update_success=True,
+            stop_request=None,
+            offer_active=False,
+            client=Mock(spec=CelloClient),
+        )
+        self.c.entry.entry_id = "test-account"
+        self.c.location_name.return_value = "אזור בדיקה"
+        self.c.stats.rates.return_value = [WEEK, FRIDAY]
+        self.c.client.tariffs.return_value = [WEEK, FRIDAY]
+        self.c.client.vehicles.return_value = [CAR]
+        self.c.change = AsyncMock(side_effect=self.change)
+        self.c.async_refresh = AsyncMock()
+        self.phone = SimpleNamespace(
+            entry_id="test-phone", disabled_by=None, data={"user_id": OWNER, "device_name": "Test phone"}
+        )
+        self.c.hass.config_entries.async_entries.return_value = [self.phone]
+        self.c.hass.services.has_service.side_effect = lambda d, s: (d, s) == ("notify", PHONE)
+        self.send = self.c.hass.services.async_call = AsyncMock()
+
+    def save(self, state):
+        self.saved = state.copy()
+
+    async def change(self, action, params, *, guard, user_id):
+        assert user_id == OWNER
+        assert action in ("start_parking", "extend_parking")
+        assert self.saved["status"] == "checking"
+        row = next((p for p in self.c.data if p.vehicle == CAR), None)
+        if not guard(self.before_send(row)):
+            raise ServiceValidationError("Fresh preflight check failed")
+        self.writes.append((action, params))
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+    async def boot(self):
+        self.auto = AutoParking(self.c)
+        await self.auto.load()
+        self.auto.setup()
+        self.auto._calendar = AsyncMock(return_value=frozenset())
+        if not self.auto.enabled:
+            await self.auto.enable(OWNER)
+        self.auto._started = True
+
+    async def at(self, now, *sessions):
+        self.now = now
+        self.c.data = [replace(p, server_time=now) for p in sessions]
+        await self.auto._run()
+
+    def actions(self):
+        domain, phone, payload = self.send.await_args.args
+        assert (domain, phone) == ("notify", PHONE)
+        assert self.send.await_args.kwargs["blocking"]
+        actions = payload["data"].get("actions", [])
+        assert all(a["authenticationRequired"] for a in actions)
+        return {a["action"].rsplit("_", 1)[-1]: a["action"] for a in actions}
+
+    async def press(self, action, user=OWNER, parent=None):
+        await self.auto.mobile(
+            SimpleNamespace(data={"action": action}, context=SimpleNamespace(user_id=user, parent_id=parent))
+        )
+
+    async def offer(self):
+        await self.at(CLOSE - 30 * MINUTE, FINAL)
+        assert self.auto.status == "final" and not self.auto.can_skip
+        assert self.actions() == {}
+        await self.at(CLOSE - 5 * MINUTE, FINAL)
+        assert not self.writes
+        await self.at(CLOSE)
+        assert self.auto.status == "offer" and not self.writes
+        assert self.auto.attributes["tomorrow_at"] == MORNING.isoformat()
+        assert self.auto.attributes["tomorrow_price"] == FRIDAY["HourPrice"]
+        assert set(self.actions()) == {"tomorrow", "cancel"}
+        return self.actions()
+
+
+@pytest.fixture
+async def sim(monkeypatch):
+    s = Simulation(monkeypatch)
+    await s.boot()
+    yield s
+    s.auto.close()
+
+
+@pytest.mark.parametrize("approved", [False, True])
+async def test_prompt_then_exactly_one_checked_renewal(sim, approved):
+    await sim.at(NOON)
+    await sim.at(PROMPT - MINUTE, SESSION)
+    assert sim.auto.status == "monitoring"
+    assert sim.auto.attributes["prompt_at"] == PROMPT.isoformat()
+    assert sim.auto.attributes["extends_at"] == EXTEND.isoformat()
+    sim.send.assert_not_awaited()
+    await sim.at(PROMPT, SESSION)
+    assert sim.auto.status == "asking"
+    actions = sim.actions()
+    assert set(actions) == {"yes", "skip"}
+    assert sim.auto.state["nonce"] not in repr(sim.auto.attributes)
+    assert sim.auto.state["nonce"] not in repr(sim.notifications.async_create.call_args)
+    await sim.at(PROMPT + MINUTE, SESSION)
+    sim.send.assert_awaited_once()
+    if approved:
+        await sim.press(actions["yes"])
+        assert sim.auto.status == "approved"
+        await sim.press(actions["yes"])
+        assert sim.send.await_count == 2
+    await sim.at(EXTEND - MINUTE, SESSION)
+    assert not sim.writes
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.status == "monitoring"
+    assert sim.writes == [("extend_parking", {"confirm": True, "session_id": SESSION.id, "vehicle": CAR})]
+    await sim.at(EXTEND + MINUTE, FINAL)
+    await sim.press(actions["skip"])
+    assert sim.auto.status == "monitoring"
+    sim.c.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize("approved", [True, False])
+async def test_decline_or_revoke_never_stops_and_resets_at_next_session(sim, approved):
+    await sim.at(PROMPT, SESSION)
+    if approved:
+        await sim.press(sim.actions()["yes"])
+    await sim.press(sim.actions()["skip"])
+    await sim.at(PROMPT + MINUTE)
+    await sim.at(PROMPT + 2 * MINUTE, SESSION)
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.enabled and sim.auto.status == "skipped"
+    await sim.at(END)
+    assert sim.auto.status == "monitoring"
+    await sim.at(CLOSE - 30 * MINUTE, replace(FINAL, id=850))
+    assert sim.auto.status == "final"
+    sim.c.change.assert_not_awaited()
+
+
+async def test_no_current_parking_never_renews_or_generates_a_new_session(sim):
+    await sim.at(PROMPT, replace(SESSION, vehicle="00000002"))
+    sim.send.assert_not_awaited()
+    await sim.at(PROMPT, SESSION)
+    stale = sim.actions()
+    await sim.at(EXTEND)
+    await sim.press(stale["yes"])
+    await sim.at(MORNING)
+    assert sim.auto.enabled and sim.auto.status == "monitoring"
+    sim.c.change.assert_not_awaited()
+
+
+async def test_ignore_untrusted_and_stale_decisions(sim):
+    await sim.at(PROMPT, SESSION)
+    first = sim.actions()
+    await sim.press(first["yes"].replace("_yes", "_other_yes"))
+    await sim.press(first["yes"].replace("_yes", "_tomorrow"))
+    for user, parent in [(None, None), ("other", None), (OWNER, "automation")]:
+        await sim.press(first["skip"], user, parent)
+        await sim.press(first["yes"], user, parent)
+    assert sim.auto.status == "asking"
+    with pytest.raises(ServiceValidationError):
+        await sim.auto.disable("other")
+    await sim.at(PROMPT + MINUTE, replace(SESSION, id=777))
+    assert sim.actions()["yes"] != first["yes"]
+    await sim.press(first["yes"])
+    await sim.press(first["skip"])
+    assert sim.auto.status == "asking"
+    await sim.auto.disable(OWNER)
+    assert sim.saved == {}
+    await sim.press(first["yes"])
+    sim.c.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("decision", ["no_reply", "reject", "revoke"])
+async def test_next_morning_impossible_without_explicit_current_approval(sim, decision):
+    actions = await sim.offer()
+    await sim.press(actions["tomorrow"], "other")
+    await sim.press(actions["tomorrow"], OWNER, "script")
+    assert sim.auto.status == "offer"
+    if decision == "reject":
+        await sim.press(actions["cancel"])
+    elif decision == "revoke":
+        await sim.press(actions["tomorrow"])
+        assert sim.auto.status == "scheduled"
+        await sim.press(sim.actions()["cancel"])
+    await sim.at(MORNING)
+    await sim.press(actions["tomorrow"])
+    await sim.at(MORNING + MINUTE)
+    sim.c.change.assert_not_awaited()
+
+
+async def test_morning_restart_is_one_use_and_resumes_renewals_after_ha_restart(sim):
+    actions = await sim.offer()
+    await sim.press(actions["tomorrow"])
+    await sim.press(actions["cancel"])
+    assert sim.auto.status == "scheduled"
+    sim.auto.close()
+    await sim.boot()
+    await sim.at(MORNING - MINUTE)
+    sim.c.change.assert_not_awaited()
+    await sim.at(MORNING)
+    assert sim.writes == [("start_parking", {"confirm": True, "vehicle": CAR, "city_id": 7, "zone_id": 5})]
+    await sim.press(actions["tomorrow"])
+    await sim.at(MORNING + MINUTE)
+    sim.c.change.assert_awaited_once()
+    await sim.at(TOMORROW.end - 30 * MINUTE, TOMORROW)
+    assert set(sim.actions()) == {"yes", "skip"}
+    await sim.at(TOMORROW.end - 5 * MINUTE, TOMORROW)
+    assert [name for name, _ in sim.writes] == ["start_parking", "extend_parking"]
+    assert sim.writes[-1][1]["session_id"] == TOMORROW.id
+
+
+@pytest.mark.parametrize("problem", ["late", "new_session", "price", "vehicle", "holiday", "unavailable"])
+async def test_fail_closed_at_next_day_preflight(sim, problem):
+    await sim.press((await sim.offer())["tomorrow"])
+    if problem == "price":
+        sim.c.client.tariffs.return_value = [WEEK, {**FRIDAY, "HourPrice": 9}]
+    elif problem == "vehicle":
+        sim.c.client.vehicles.return_value = []
+    elif problem == "holiday":
+        sim.auto._calendar.return_value = {MORNING.date()}
+    elif problem == "unavailable":
+        sim.c.last_update_success = False
+    await sim.at(
+        MORNING + (3 * MINUTE if problem == "late" else timedelta()),
+        *([TOMORROW] if problem == "new_session" else []),
+    )
+    assert sim.auto.status != "scheduled"
+    sim.c.change.assert_not_awaited()
+
+
+async def test_no_consent_prompt_if_tomorrow_has_no_paid_hours(sim):
+    sim.c.stats.rates.return_value = [WEEK]
+    await sim.at(CLOSE - 30 * MINUTE, FINAL)
+    await sim.at(CLOSE)
+    assert sim.actions() == {}
+    assert sim.auto.status != "offer"
+    await sim.at(MORNING)
+    sim.c.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("problem", ["rate", "delivery", "late", "two_sessions"])
+async def test_missing_advance_notice_prevents_auto_charge(sim, problem):
+    if problem == "rate":
+        sim.c.stats.rates.return_value = []
+    elif problem == "delivery":
+        sim.send.side_effect = HomeAssistantError("offline")
+    if problem == "two_sessions":
+        await sim.at(PROMPT, SESSION, replace(SESSION, id=222))
+    else:
+        await sim.at(EXTEND - 4 * MINUTE if problem == "late" else PROMPT, SESSION)
+    assert sim.auto.status == "blocked"
+    await sim.at(EXTEND + MINUTE, SESSION)
+    sim.c.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("problem", ["network", "refresh", "stop", "terms", "changed_tariff", "phone"])
+async def test_no_action_when_preflight_fails(sim, problem):
+    await sim.at(PROMPT, SESSION)
+    if problem == "network":
+        sim.c.client.tariffs.side_effect = CelloError("offline")
+    elif problem == "refresh":
+        sim.c.last_update_success = False
+    elif problem == "stop":
+        sim.c.stop_request = object()
+    elif problem == "terms":
+        sim.c.offer_active = True
+    elif problem == "changed_tariff":
+        sim.c.client.tariffs.return_value = [{**WEEK, "HourPrice": 9}]
+    elif problem == "phone":
+        sim.phone.disabled_by = "user"
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.status == "blocked"
+    sim.c.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fresh", [None, replace(SESSION, id=123), replace(SESSION, end=CLOSE), SESSION])
+async def test_guard_rechecks_the_final_session_and_clock_before_post(sim, fresh):
+    await sim.at(PROMPT, SESSION)
+    sim.before_send = lambda row: fresh
+    await sim.at(EXTEND, SESSION)
+    assert not sim.writes
+    assert sim.auto.status == "blocked"
+    sim.c.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "result",
+    [HomeAssistantError("charge uncertain"), TimeoutError(), CelloError("limit"), {"verified": True}],
+)
+async def test_unknown_payment_outcome_never_retries(sim, result):
+    sim.reply = result
+    await sim.at(PROMPT, SESSION)
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.status == "blocked" and not sim.auto.can_skip
+    assert len(sim.writes) == 1
+    await sim.at(EXTEND + MINUTE, SESSION)
+    sim.c.change.assert_awaited_once()
+
+
+async def test_interrupted_claim_is_never_retried(sim):
+    await sim.at(PROMPT, SESSION)
+    sim.auto.close()
+    sim.saved.update(status="checking")
+    await sim.boot()
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.status == "blocked"
+    sim.c.change.assert_not_awaited()
+
+
+async def test_timer_refreshes_and_only_one_job_can_run(sim):
+    await sim.at(NOON, SESSION)
+    assert sim.timer.call_args.args[-1] == PROMPT
+    sim.now = PROMPT
+    sim.c.data = [replace(SESSION, server_time=PROMPT)]
+    jobs = []
+    sim.c.entry.async_create_background_task.side_effect = lambda hass, task, name: jobs.append(task)
+    await sim.auto._wake(PROMPT)
+    sim.auto.queue()
+    sim.c.async_refresh.assert_awaited_once()
+    assert len(jobs) == 1
+    await jobs.pop()
+    assert sim.auto.status == "asking"
+    assert sim.timer.call_args.args[-1] == EXTEND
+    await sim.auto.disable(OWNER)
+    assert sim.auto.status == "off" and not sim.auto.enabled
+    await sim.auto._wake(EXTEND)
+    assert not jobs
+    sim.c.change.assert_not_awaited()
+
+
+async def test_skip_during_fresh_tariff_check_vetoes_post(sim):
+    await sim.at(PROMPT, SESSION)
+    skip = sim.actions()["skip"]
+    checking, proceed = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args):
+        checking.set()
+        await proceed.wait()
+        return [WEEK, FRIDAY]
+
+    sim.c.client.tariffs.side_effect = delayed
+    async with asyncio.timeout(2):
+        job = asyncio.create_task(sim.at(EXTEND, SESSION))
+        await checking.wait()
+        decline = asyncio.create_task(sim.press(skip))
+        await asyncio.sleep(0)
+        proceed.set()
+        await asyncio.gather(job, decline)
+    sim.c.change.assert_not_awaited()
+    assert not sim.writes
+
+
+@pytest.mark.parametrize("kind", ["skip", "cancel", "disable"])
+async def test_owner_can_veto_until_the_final_guard(sim, kind):
+    if kind == "cancel":
+        await sim.press((await sim.offer())["tomorrow"])
+        when, rows, action = MORNING, [], sim.actions()["cancel"]
+    else:
+        await sim.at(PROMPT, SESSION)
+        when, rows, action = EXTEND, [SESSION], sim.actions()["skip"]
+    checking, proceed = asyncio.Event(), asyncio.Event()
+
+    async def paused(*args, **kwargs):
+        assert sim.auto.status == "checking"
+        checking.set()
+        await proceed.wait()
+        return await sim.change(*args, **kwargs)
+
+    sim.c.change.side_effect = paused
+    async with asyncio.timeout(2):
+        job = asyncio.create_task(sim.at(when, *rows))
+        await checking.wait()
+        veto = asyncio.create_task(sim.auto.disable(OWNER) if kind == "disable" else sim.press(action))
+        await asyncio.sleep(0)
+        proceed.set()
+        await asyncio.gather(job, veto)
+    assert not sim.writes
+
+
+async def test_end_of_day_offer_survives_seconds_of_provider_rounding(sim):
+    late = replace(FINAL, end=CLOSE + timedelta(seconds=37))
+    await sim.at(CLOSE - 30 * MINUTE, late)
+    await sim.at(CLOSE, late)
+    await sim.press(sim.actions()["tomorrow"])
+    sent = sim.send.await_count
+    await sim.at(CLOSE + timedelta(seconds=15), late)
+    await sim.at(CLOSE + MINUTE)
+    assert sim.auto.status == "scheduled"
+    assert sim.send.await_count == sent
+    sim.c.change.assert_not_awaited()
+
+
+async def test_early_rounding_preserves_end_of_day_notice(sim):
+    early = replace(FINAL, end=CLOSE - timedelta(seconds=30))
+    await sim.at(CLOSE - 30 * MINUTE, early)
+    await sim.at(early.end)
+    await sim.at(CLOSE)
+    assert set(sim.actions()) == {"tomorrow", "cancel"}
+    sim.c.change.assert_not_awaited()
+
+
+async def test_failed_durable_claim_cannot_be_followed_by_a_post(sim):
+    await sim.at(PROMPT, SESSION)
+
+    def failed_claim(state):
+        if state["status"] == "checking":
+            raise OSError("storage failure")
+        sim.save(state)
+
+    sim.store.async_save.side_effect = failed_claim
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.status == "blocked"
+    sim.c.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("problem", ["other_user", "two_devices", "unregistered_car", "stale_data"])
+async def test_enabling_requires_owned_phone_and_car(sim, problem):
+    await sim.auto.disable(OWNER)
+    if problem == "other_user":
+        sim.phone.data["user_id"] = "other"
+    elif problem == "two_devices":
+        other = SimpleNamespace(entry_id="other-phone", disabled_by=None, data=sim.phone.data)
+        sim.c.hass.config_entries.async_entries.return_value = [sim.phone, other]
+    elif problem == "unregistered_car":
+        sim.c.vehicles = []
+    elif problem == "stale_data":
+        sim.c.last_update_success = False
+    with pytest.raises(ServiceValidationError):
+        await sim.auto.enable(OWNER)
+    assert not sim.auto.enabled
+    sim.c.change.assert_not_awaited()

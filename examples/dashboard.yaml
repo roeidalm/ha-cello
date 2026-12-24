@@ -25,9 +25,23 @@ views:
                     entity_id: button.cello_refresh
           - type: markdown
             content: |-
+              {% macro cost(entity) -%}
+                {% set value = states(entity) -%}
+                {{ ('%.2f ₪' | format(value | float)) if is_number(value) else '—' }}
+              {%- endmacro %}
+              {% macro elapsed(value) -%}
+                {% if is_number(value) and value | float >= 0 -%}
+                  {% set t = value | int -%}
+                  {{ '%d:%02d:%02d' | format(t // 3600, t // 60 % 60, t % 60) }}
+                {%- else -%}—{%- endif %}
+              {%- endmacro %}
               {% set active = states('binary_sensor.cello_parking_active') %}
               {% set end = as_timestamp(states('sensor.cello_parking_ends'), none) %}
-              {% if active == 'on' %}
+              {% set settled = 'sensor.cello_settled_today' %}
+              {% if not has_value('select.cello_vehicle') %}
+              ## בחירת רכב
+              בחרו רכב כדי להציג את פרטי החניה והסיכום היומי.
+              {% elif active == 'on' %}
               {% if is_state('binary_sensor.cello_expiring_soon', 'on') %}
               ## החניה עומדת להסתיים
               {% else %}
@@ -46,6 +60,24 @@ views:
               {% else %}
               ## מצב החניה אינו זמין
               יש לרענן ולבדוק ישירות מול Cello לפני כל פעולה.
+              {% endif %}
+              {% if has_value('select.cello_vehicle') and active in ['on', 'off'] %}
+
+              | לרכב הנבחר | משך החניה | עלות |
+              | --- | ---: | ---: |
+              {% if active == 'on' -%}
+              | החניה הנוכחית | {{ elapsed(states('sensor.cello_current_duration')) }} | {{ cost('sensor.cello_current_cost') }} |
+              {% endif -%}
+              | **היום עד כה** | **{{ elapsed(states('sensor.cello_today_duration')) }}** | **{{ cost('sensor.cello_today_cost') }}** |
+              | חניות שהסתיימו | {{ elapsed(state_attr(settled, 'seconds') if has_value(settled) else none) }} | {{ cost(settled) }} |
+
+              {% if not has_value(settled) %}
+              דוח החניות שהסתיימו אינו זמין כרגע.
+              {% elif active == 'on' and not has_value('sensor.cello_current_cost') %}
+              אין מספיק נתונים לחישוב העלות של החניה הפעילה.
+              {% elif active == 'on' %}
+              הסכום היומי כולל אומדן לחניה הפעילה עד עכשיו וחיובים שדיווחה Cello על חניות שהסתיימו.
+              {% endif %}
               {% endif %}
           - type: conditional
             conditions:
@@ -67,7 +99,7 @@ views:
                     - entity: sensor.cello_parking_ends
                       name: סיום צפוי
                     - entity: sensor.cello_parking_amount
-                      name: סכום לפי Cello
+                      name: צפי עד הסיום לפי Cello
           - type: conditional
             conditions:
               - condition: state
@@ -200,6 +232,128 @@ views:
                       entity_id: button.cello_cancel_offer
       - type: vertical-stack
         cards:
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: switch.cello_auto_extend
+                name: הארכה אוטומטית
+          - type: markdown
+            content: |-
+              {% set entity = 'sensor.cello_auto_status' %}
+              {% set status = states(entity) %}
+              {% set suffix = (state_attr(entity, 'vehicle_suffix') or '') | string %}
+              {% set closes = as_timestamp(state_attr(entity, 'closes_at'), none) %}
+              {% set prompt = as_timestamp(state_attr(entity, 'prompt_at'), none) %}
+              {% set extend = as_timestamp(state_attr(entity, 'extends_at'), none) %}
+              {% set opening = as_timestamp(state_attr(entity, 'tomorrow_at'), none) %}
+              {% set rate = state_attr(entity, 'tomorrow_price') %}
+              {% set location = state_attr(entity, 'location') %}
+              {% if not has_value('switch.cello_auto_extend') or not has_value(entity) %}
+              **מצב ההארכה אינו זמין.** יש לוודא את תוקף החניה ישירות ב־Cello.
+              {% elif is_state('switch.cello_auto_extend', 'off') or status == 'off' %}
+              **ההארכה האוטומטית כבויה.** בהפעלה המתג יישאר דולק לרכב הנבחר גם בחניות הבאות.
+              {% else %}
+              {% if suffix | length >= 3 %}**רכב שמסתיים ב־{{ suffix[-3:] | e }}**{% endif %}
+
+              {% if status in ['offer', 'scheduled'] %}
+              {% if location %}{{ location | e }}{% endif %}
+
+              {% if is_number(rate) %}**תעריף להפעלה הבאה · {{ '%.2f ₪' | format(rate | float) }} לשעה**{% endif %}
+
+              {% endif %}
+              {% if status == 'scheduled' and opening is not none %}
+              **הפעלה בתשלום נקבעה ל־{{ opening | timestamp_custom('%d/%m') }} בשעה {{ opening | timestamp_custom('%H:%M') }}.**
+              אם הרכב עזב את המקום, בטלו את התזמון.
+              {% elif status == 'offer' and opening is not none %}
+              **שעות התשלום הסתיימו. הרכב עדיין חונה באותו מקום?**
+              אפשר לתזמן הפעלה בתשלום ל־{{ opening | timestamp_custom('%d/%m') }} בשעה {{ opening | timestamp_custom('%H:%M') }}. נדרש אישור מפורש.
+              {% elif status == 'final' %}
+              **סוף שעות התשלום היום{% if closes is not none %} ב־{{ closes | timestamp_custom('%H:%M') }}{% endif %}.** לא תישלח בקשת הארכה נוספת היום. הפעלה למחר דורשת אישור נפרד.
+              {% elif status == 'blocked' %}
+              **לא ניתן להמשיך אוטומטית.** בדקו את מצב החניה ב־Cello לפני פעולה נוספת.
+              {% elif status == 'checking' %}
+              **הפעולה נבדקת מול Cello.** המתינו לתוצאת האימות.
+              {% elif status == 'skipped' %}
+              **ההארכה הקרובה בוטלה.** החניה הקיימת ממשיכה עד מועד הסיום שלה.
+              {% elif status in ['asking', 'approved', 'monitoring'] %}
+              {% if status == 'asking' %}
+              **להאריך את החניה?** אפשר לדלג על ההארכה הקרובה בלבד.
+              {% elif status == 'approved' %}
+              **ההארכה הקרובה אושרה.** התוצאה תוצג אחרי האימות מול Cello.
+              {% elif prompt is not none %}
+              **הודעה לטלפון ב־{{ prompt | timestamp_custom('%H:%M') }}**
+              {% elif extend is none %}
+              ההארכה מופעלת רק כשיש חניה פעילה.
+              {% endif %}
+              {% if extend is not none %}
+              בקשת הארכה ב־**{{ extend | timestamp_custom('%H:%M') }}**{% if closes is not none %} · שעות התשלום מסתיימות ב־{{ closes | timestamp_custom('%H:%M') }}{% endif %}
+              {% endif %}
+              {% else %}
+              בדקו את מצב ההארכה ואת תוקף החניה ב־Cello.
+              {% endif %}
+              {% endif %}
+              {% if status in ['off', 'monitoring', 'asking'] %}
+
+              {% if status != 'asking' %}30 דקות לפני הסיום תישלח שאלה לטלפון. {% endif %}ללא תשובה, תתבקש הארכה בתשלום 5 דקות לפני הסיום. החניה לא תופסק אוטומטית.
+              {% endif %}
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: switch.cello_auto_extend
+                state: "on"
+              - condition: state
+                entity: button.cello_skip_extension
+                state_not: "unavailable"
+            card:
+              type: button
+              name: דילוג על ההארכה הקרובה
+              icon: mdi:timer-off-outline
+              icon_height: 28px
+              tap_action:
+                action: perform-action
+                perform_action: button.press
+                target:
+                  entity_id: button.cello_skip_extension
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: sensor.cello_auto_status
+                state: "offer"
+              - condition: state
+                entity: button.cello_schedule_tomorrow
+                state_not: "unavailable"
+            card:
+              type: button
+              name: תזמון חניה למחר
+              icon: mdi:calendar-plus
+              icon_height: 28px
+              tap_action:
+                action: perform-action
+                perform_action: button.press
+                target:
+                  entity_id: button.cello_schedule_tomorrow
+                confirmation:
+                  text: הרכב עדיין חונה באותו מקום? האישור יתזמן חניה בתשלום באותו אזור ובשעה המוצגת. ההארכה האוטומטית תמשיך לפעול גם מחר.
+                  confirm_text: כן, לתזמן בתשלום
+                  dismiss_text: חזרה
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: sensor.cello_auto_status
+                state: ["offer", "scheduled"]
+              - condition: state
+                entity: button.cello_cancel_tomorrow
+                state_not: "unavailable"
+            card:
+              type: button
+              name: לא להפעיל מחר
+              icon: mdi:calendar-remove-outline
+              icon_height: 28px
+              tap_action:
+                action: perform-action
+                perform_action: button.press
+                target:
+                  entity_id: button.cello_cancel_tomorrow
           - type: entities
             title: בחירת מקום לחניה
             show_header_toggle: false

@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VEHICLE = "00123456"
 NOW = datetime(2026, 1, 15, 12, tzinfo=ISRAEL)
 PARKED = Parking(
-    999, VEHICLE, 4, 2, "חוף", NOW - timedelta(hours=1), NOW + timedelta(minutes=12), NOW, 7.0, 5
+    999, VEHICLE, 4, 2, "חוף", NOW - timedelta(hours=1), NOW + timedelta(minutes=12), NOW, 8.4, 5
 )
 DATA = {"customer_id": "1122", "app_key": "local-key", "token": "local-token", "session_id": "local-id"}
 
@@ -33,7 +33,32 @@ async def test_setup_and_services(tmp_path):
     client.active.return_value = [PARKED]
     client.vehicles.return_value = [VEHICLE, "12340000"]
     client.locations.return_value = {4: ("עיר", {2: "חוף", 6: "מרכז"}), 5: ("כפר", {0: "רחבי העיר"})}
-    client.tariffs.return_value = [{"ID": 5, "HourPrice": 7.0, "CategoryTypeName": "אורח"}]
+    client.tariffs.return_value = [
+        {
+            "ID": 5,
+            "CityID": 4,
+            "ZoneID": 2,
+            "TypeID": 1,
+            "CategoryTypeID": 3,
+            "DaysOfWeek": 31,
+            "HourPrice": 7.0,
+            "CategoryTypeName": "אורח",
+            "BeginAt": "08:00",
+            "EndAt": "18:00",
+        }
+    ]
+    client._request.return_value = {
+        "List": [
+            {
+                "ID": 987,
+                "Type": 1,
+                "CarNumber": VEHICLE,
+                "Price": 3.5,
+                "DateIn": "15-01-2026 09:00:00",
+                "DateOut": "15-01-2026 09:30:00",
+            }
+        ]
+    }
     events = []
 
     def state(entity_id):
@@ -73,6 +98,14 @@ async def test_setup_and_services(tmp_path):
         assert len(events) == 1
         assert events[0].data["session_id"] == PARKED.id
         assert state("sensor.cello_minutes_remaining") == "12"
+        assert float(state("sensor.cello_current_cost")) == 7
+        assert float(state("sensor.cello_today_cost")) == 10.5
+        assert float(state("sensor.cello_settled_today")) == 3.5
+        assert int(state("sensor.cello_current_duration")) == 3600
+        assert int(state("sensor.cello_today_duration")) == 5400
+        assert state("switch.cello_auto_extend") == "off"
+        assert state("sensor.cello_auto_status") == "off"
+        assert state("button.cello_schedule_tomorrow") == "unavailable"
         assert state("sensor.cello_active_vehicle") == VEHICLE
         assert state("binary_sensor.cello_parking_active") == "on"
         assert state("binary_sensor.cello_expiring_soon") == "on"
@@ -112,6 +145,39 @@ async def test_setup_and_services(tmp_path):
         assert not hass.services.has_service("cello", "stop_parking")
         user = await hass.auth.async_create_user("Synthetic test")
         owner = Context(user_id=user.id)
+
+        async def toggle(service):
+            await hass.services.async_call(
+                "switch",
+                service,
+                {"entity_id": "switch.cello_auto_extend"},
+                blocking=True,
+                context=Context(user_id=user.id),
+            )
+
+        auto = entry.runtime_data.auto
+        with (
+            patch.object(auto, "_phones", return_value={"demo": "mobile_app_test"}),
+            patch("custom_components.cello.automatic._now", return_value=NOW),
+            patch.object(auto, "_notify", new=AsyncMock(return_value=True)),
+        ):
+            await toggle("turn_on")
+            assert state("switch.cello_auto_extend") == "on"
+            async with auto._lock:
+                await auto.tick()
+            assert state("sensor.cello_auto_status") == "asking"
+            assert state("button.cello_skip_extension") != "unavailable"
+            await hass.services.async_call(
+                "button",
+                "press",
+                {"entity_id": "button.cello_skip_extension"},
+                blocking=True,
+                context=Context(user_id=user.id),
+            )
+            assert state("sensor.cello_auto_status") == "skipped"
+            assert state("switch.cello_auto_extend") == "on"
+            await toggle("turn_off")
+            client.change.assert_not_awaited()
 
         async def press(which, context):
             await hass.services.async_call(

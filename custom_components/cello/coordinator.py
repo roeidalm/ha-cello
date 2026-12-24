@@ -18,7 +18,10 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import AuthError, CelloClient, CelloError, ConfirmationNeeded, Locations, Parking
+from .automatic import AutoParking
 from .const import DEFAULT_WARNING, DOMAIN, POLL_SECONDS
+from .history import DailyStats
+from .hours import window
 
 _LOGGER = logging.getLogger(__name__)
 type CelloEntry = ConfigEntry[CelloCoordinator]
@@ -66,6 +69,8 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         )
         self.entry = entry
         self.client = client
+        self.stats = DailyStats()
+        self.auto = AutoParking(self)
         self.vehicles: list[str] = []
         self.locations: Locations = {}
         self.vehicle: str | None = None
@@ -127,7 +132,11 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             _identity(p) == _identity(pending.parking) and p.minutes > 0 for p in sessions
         ):
             self._clear_stop()
-        nearing = {p.id: p.end.isoformat() for p in sessions if 0 < p.minutes <= self.warning}
+        nearing = {
+            p.id: p.end.isoformat()
+            for p in sessions
+            if 0 < p.minutes <= self.warning and not self.auto.manages(p.vehicle)
+        }
         for pid, end in self._warned.items():
             if nearing.get(pid) != end:
                 persistent_notification.async_dismiss(self.hass, self._notification(pid))
@@ -169,6 +178,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         async with self._lock:
             try:
                 sessions = await self.client.active()
+                force = self._catalog_at == float("-inf")
                 initial = not self.locations
                 if initial or monotonic() - self._catalog_at > 6 * 3600:
                     try:
@@ -197,6 +207,9 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                     self.zone_id = None
                 self.update_warnings(sessions)
                 await self._tariffs()
+                await self.stats.update(
+                    self.client, sessions, self.city_id, self.zone_id, self.schedules, force=force
+                )
                 return sessions
             except AuthError as err:
                 raise ConfigEntryAuthFailed from err
@@ -376,7 +389,13 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         )
 
     async def change(
-        self, action: str, args: dict, *, approval: StopRequest | None = None, user_id: str | None = None
+        self,
+        action: str,
+        args: dict,
+        *,
+        approval: StopRequest | None = None,
+        user_id: str | None = None,
+        guard: Callable[[Parking | None], bool] | None = None,
     ) -> dict:
         """Reject duplicate, ambiguous, stale and unconfirmed actions."""
         if args.get("confirm") is not True:
@@ -400,7 +419,9 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self._changing = True
         try:
             async with self._lock:
-                return await self._change_locked(action, args, vehicle, city, zone, shown, approval, user_id)
+                return await self._change_locked(
+                    action, args, vehicle, city, zone, shown, approval, user_id, guard
+                )
         except AuthError as err:
             self.entry.async_start_reauth(self.hass)
             raise HomeAssistantError("Sign in to Cello again") from err
@@ -427,7 +448,9 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 },
             )
 
-    async def _change_locked(self, action, args, vehicle, city, zone, shown, approval, user_id) -> dict:
+    async def _change_locked(
+        self, action, args, vehicle, city, zone, shown, approval, user_id, guard
+    ) -> dict:
         if monotonic() < max(self._cooldown.get(vehicle, 0), self._completed.get((action, vehicle), 0)):
             raise ServiceValidationError("Recent parking request. Check the refreshed state before retrying")
         sessions = await self.client.active()
@@ -453,6 +476,22 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             if args.get("session_id", before.id) != before.id:
                 raise ServiceValidationError("The requested parking session has changed")
             city, zone = before.city_id, before.zone_id
+            if action == "extend_parking":
+                win = window(before, self.stats.rates(before))
+                if win.closes and win.closes <= before.end + timedelta(seconds=59):
+                    raise ServiceValidationError(
+                        f"החניה כבר מגיעה לסוף שעות התשלום ב־{win.closes:%H:%M}. לא נשלחה בקשת הארכה."
+                    )
+
+        if guard is not None:
+            # Only an approved renewal or a dated morning start may reach this path.
+            app = [p for p in await self.client.app_active() if p.vehicle == vehicle]
+            if (
+                action not in ("start_parking", "extend_parking")
+                or [_identity(p) for p in app] != [_identity(p) for p in matches]
+                or not guard(before)
+            ):
+                raise ServiceValidationError("Automatic parking preflight failed")
 
         code = None
         if args.get("accept_confirmation"):
@@ -487,6 +526,8 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             self._result(action, vehicle, "unverified")
             raise
         self._result(action, vehicle, "verified")
+        await self.stats.update(self.client, self.data, self.city_id, self.zone_id, self.schedules)
+        self.async_update_listeners()
         return result
 
     async def _send_and_verify(self, action, vehicle, city, zone, before, code, user_id) -> dict:

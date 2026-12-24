@@ -89,6 +89,24 @@
           "unverified": "לא אומת — יש לבדוק בסלו",
           "confirmation_required": "נדרש אישור נוסף"
         }
+      },
+      "current_duration": {
+        "name": "משך החניה הנוכחית"
+      },
+      "today_duration": {
+        "name": "משך החניה היום"
+      },
+      "current_cost": {
+        "name": "עלות החניה עד כה (אומדן)"
+      },
+      "today_cost": {
+        "name": "עלות כוללת היום (אומדן)"
+      },
+      "settled_today": {
+        "name": "חיובים מחניות שהסתיימו היום"
+      },
+      "auto_status": {
+        "name": "מצב ההארכה האוטומטית"
       }
     },
     "binary_sensor": {
@@ -136,6 +154,20 @@
       },
       "cancel_offer": {
         "name": "ביטול ההצעה של סלו"
+      },
+      "skip_extension": {
+        "name": "לא להאריך הפעם"
+      },
+      "schedule_tomorrow": {
+        "name": "אישור הפעלה למחר"
+      },
+      "cancel_tomorrow": {
+        "name": "ביטול הפעלה למחר"
+      }
+    },
+    "switch": {
+      "auto_extend": {
+        "name": "הארכה אוטומטית"
       }
     }
   },

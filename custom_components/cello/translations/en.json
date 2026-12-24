@@ -89,6 +89,24 @@
           "unverified": "Unverified — check Cello",
           "confirmation_required": "Additional approval required"
         }
+      },
+      "current_duration": {
+        "name": "Current duration"
+      },
+      "today_duration": {
+        "name": "Today duration"
+      },
+      "current_cost": {
+        "name": "Current cost"
+      },
+      "today_cost": {
+        "name": "Today cost"
+      },
+      "settled_today": {
+        "name": "Settled today"
+      },
+      "auto_status": {
+        "name": "Auto status"
       }
     },
     "binary_sensor": {
@@ -136,6 +154,20 @@
       },
       "cancel_offer": {
         "name": "Cancel offer"
+      },
+      "skip_extension": {
+        "name": "Skip extension"
+      },
+      "schedule_tomorrow": {
+        "name": "Schedule tomorrow"
+      },
+      "cancel_tomorrow": {
+        "name": "Cancel tomorrow"
+      }
+    },
+    "switch": {
+      "auto_extend": {
+        "name": "Auto extend"
       }
     }
   },

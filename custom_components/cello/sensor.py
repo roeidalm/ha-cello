@@ -5,6 +5,14 @@ from homeassistant.const import UnitOfTime
 
 from .entity import CelloEntity
 
+TOTALS = {
+    "current_cost": "active_estimate",
+    "current_duration": "active_seconds",
+    "today_cost": "today_estimate",
+    "today_duration": "today_seconds",
+    "settled_today": "settled_amount",
+}
+
 SENSORS = {
     "last_verification": (SensorDeviceClass.ENUM, None, "mdi:check-decagram-outline"),
     "active_vehicle": (None, None, "mdi:car"),
@@ -13,6 +21,12 @@ SENSORS = {
     "parking_ends": (SensorDeviceClass.TIMESTAMP, None, "mdi:clock-end"),
     "minutes_remaining": (SensorDeviceClass.DURATION, UnitOfTime.MINUTES, "mdi:timer-outline"),
     "parking_amount": (SensorDeviceClass.MONETARY, "ILS", "mdi:cash"),
+    "current_cost": (SensorDeviceClass.MONETARY, "ILS", "mdi:cash-clock"),
+    "current_duration": (SensorDeviceClass.DURATION, UnitOfTime.SECONDS, "mdi:timer-outline"),
+    "today_cost": (SensorDeviceClass.MONETARY, "ILS", "mdi:cash-multiple"),
+    "today_duration": (SensorDeviceClass.DURATION, UnitOfTime.SECONDS, "mdi:clock-outline"),
+    "settled_today": (SensorDeviceClass.MONETARY, "ILS", "mdi:receipt-text-outline"),
+    "auto_status": (None, None, "mdi:autorenew"),
     "tariff": (None, None, "mdi:cash-clock"),
     "active_sessions": (None, None, "mdi:parking"),
 }
@@ -32,7 +46,7 @@ class CelloSensor(CelloEntity, SensorEntity):
     @property
     def available(self) -> bool:
         c = self.coordinator
-        if self.key == "last_verification":
+        if self.key in ("last_verification", "auto_status"):
             return True
         return super().available and not (
             self.key == "tariff" and c.zone_id is not None and c.schedules is None
@@ -43,6 +57,10 @@ class CelloSensor(CelloEntity, SensorEntity):
         c = self.coordinator
         if self.key == "last_verification":
             return c.last_result.get("status")
+        if self.key == "auto_status":
+            return c.auto.status
+        if self.key in TOTALS:
+            return getattr(c.stats.summary(c.data or [], c.vehicle), TOTALS[self.key])
         if self.key == "active_sessions":
             return len(c.data or [])
         if self.key == "tariff":
@@ -81,6 +99,11 @@ class CelloSensor(CelloEntity, SensorEntity):
         c = self.coordinator
         if self.key == "last_verification":
             return dict(c.last_result)
+        if self.key == "auto_status":
+            return c.auto.attributes
+        if self.key == "settled_today":
+            result = c.stats.summary(c.data or [], c.vehicle)
+            return {"seconds": result.settled_seconds, "count": result.settled_count}
         if self.key == "active_sessions":
             return {"sessions": [p.summary() for p in c.data or []]}
         if self.key == "tariff":

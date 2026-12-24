@@ -6,6 +6,7 @@
   ],
   "config_flow": true,
   "dependencies": [
+    "holiday",
     "persistent_notification"
   ],
   "documentation": "https://github.com/roeidalm/ha-cello",
@@ -13,5 +14,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/roeidalm/ha-cello/issues",
   "requirements": [],
-  "version": "0.1.2"
+  "version": "0.2.0"
 }

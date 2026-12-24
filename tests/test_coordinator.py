@@ -447,4 +447,48 @@ async def test_external_parking_follows_city_until_manual_choice(parking):
     parking.data = await parking._async_update_data()
     assert parking.selected == SESSION
     assert (parking.city_id, parking.zone_id) == (8, 20)
-    parking.client.tariffs.assert_awaited_with(8, 20)
+    parking.client.tariffs.assert_any_await(8, 20)
+    assert (parking.city_id, parking.zone_id) == (8, 20)
+
+
+async def test_manual_extension_at_end_of_paid_hours_does_not_send_post(parking):
+    parking.stats.rates = Mock(
+        return_value=[
+            {
+                "CityID": 5,
+                "ZoneID": 12,
+                "ID": 2,
+                "TypeID": 1,
+                "DaysOfWeek": 31,
+                "CategoryTypeID": 1,
+                "HourPrice": 5,
+                "BeginAt": "08:00",
+                "EndAt": "12:30",
+            }
+        ]
+    )
+    with pytest.raises(ServiceValidationError, match="12:30"):
+        await parking.change("extend_parking", CONFIRM)
+    parking.client.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", ["start_parking", "extend_parking"])
+async def test_automatic_writes_require_agreement_before_post(parking, action):
+    if action == "start_parking":
+        parking.data = []
+        parking.client.active.return_value = []
+    else:
+        parking.client.app_active.return_value = []
+    with pytest.raises(ServiceValidationError, match="preflight"):
+        await parking.change(action, CONFIRM, guard=lambda current: True)
+    parking.client.app_active.assert_awaited_once()
+    parking.client.change.assert_not_awaited()
+
+
+async def test_automatic_extension_uses_both_views_before_and_after_write(parking):
+    parking.client.app_active.side_effect = [[SESSION], [EXTENDED]]
+    parking.client.active.side_effect = [[SESSION], [EXTENDED]]
+    result = await parking.change("extend_parking", CONFIRM, guard=lambda current: current == SESSION)
+    assert result["verified"] and result["app_verified"]
+    assert parking.client.active.await_count == parking.client.app_active.await_count == 2
+    parking.client.change.assert_awaited_once()

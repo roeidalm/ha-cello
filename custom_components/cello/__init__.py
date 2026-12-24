@@ -9,6 +9,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from .api import AuthError, CelloClient, CelloError
@@ -16,7 +17,14 @@ from .catalog import CatalogError, fetch_catalog
 from .const import DOMAIN
 from .coordinator import CelloCoordinator, CelloEntry
 
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.SELECT, Platform.BUTTON, Platform.TEXT]
+PLATFORMS = [
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+    Platform.SELECT,
+    Platform.BUTTON,
+    Platform.TEXT,
+    Platform.SWITCH,
+]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 ACCOUNT = {vol.Optional("config_entry_id"): str}
 LOCATION = {vol.Optional("city_id"): cv.positive_int, vol.Optional("zone_id"): cv.positive_int}
@@ -113,8 +121,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
     client = CelloClient(async_get_clientsession(hass), **entry.data)
     runtime = entry.runtime_data = CelloCoordinator(hass, entry, client)
     entry.async_on_unload(runtime.dismiss)
+    await runtime.auto.load()
     await runtime.async_config_entry_first_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    runtime.auto.setup()
+    runtime.async_update_listeners()
     entry.async_on_unload(entry.add_update_listener(options_changed))
     return True
 
@@ -128,3 +139,8 @@ async def options_changed(hass: HomeAssistant, entry: CelloEntry) -> None:
 
 async def async_unload_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: CelloEntry) -> None:
+    """Remove the vehicle preference and any one-time permissions with the account."""
+    await Store(hass, 1, f"cello.renewal.{entry.entry_id}", private=True).async_remove()

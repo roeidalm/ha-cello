@@ -15,6 +15,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
             OfferButton(entry, "review_offer"),
             OfferButton(entry, "confirm_offer"),
             OfferButton(entry, "cancel_offer"),
+            AutoButton(entry, "skip_extension"),
+            AutoButton(entry, "schedule_tomorrow"),
+            AutoButton(entry, "cancel_tomorrow"),
         ]
     )
 
@@ -54,6 +57,27 @@ class StopButton(_DirectButton):
             await self.coordinator.confirm_stop(user_id)
         else:
             self.coordinator.cancel_stop(user_id)
+
+
+class AutoButton(_DirectButton):
+    """Local decisions only. These controls never send a stop request."""
+
+    @property
+    def available(self) -> bool:
+        auto = self.coordinator.auto
+        if self.key == "skip_extension":
+            return auto.can_skip
+        if self.key == "cancel_tomorrow":
+            return auto.status in ("offer", "scheduled")
+        return super().available and auto.status == "offer"
+
+    @property
+    def icon(self) -> str:
+        return "mdi:calendar-plus" if self.key == "schedule_tomorrow" else "mdi:cancel"
+
+    async def async_press(self) -> None:
+        action = {"skip_extension": "skip", "schedule_tomorrow": "tomorrow", "cancel_tomorrow": "cancel"}
+        await self.coordinator.auto.respond(action[self.key], self._direct_user())
 
 
 class OfferButton(_DirectButton):

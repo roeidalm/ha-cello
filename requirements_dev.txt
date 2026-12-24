@@ -1,4 +1,6 @@
 homeassistant==2026.2.3
+holidays==0.84
+babel==2.15.0
 pytest==9.2.0
 pytest-asyncio==1.5.0
 aioresponses==0.7.9
