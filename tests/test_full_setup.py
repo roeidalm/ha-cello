@@ -1,0 +1,131 @@
+"""Load the packaged platforms and drive the actual HA service registry offline."""
+
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+import voluptuous as vol
+import yaml
+from homeassistant import loader
+from homeassistant.bootstrap import async_from_config_dict
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+
+from custom_components.cello.api import ISRAEL, CelloClient, Parking
+
+ROOT = Path(__file__).resolve().parents[1]
+VEHICLE = "00123456"
+NOW = datetime(2026, 1, 15, 12, tzinfo=ISRAEL)
+PARKED = Parking(
+    999, VEHICLE, 4, 2, "חוף", NOW - timedelta(hours=1), NOW + timedelta(minutes=12), NOW, 7.0, 5
+)
+DATA = {"customer_id": "1122", "app_key": "local-key", "token": "local-token", "session_id": "local-id"}
+
+
+async def test_setup_and_services(tmp_path):
+    (tmp_path / "custom_components").symlink_to(ROOT / "custom_components", target_is_directory=True)
+    hass = HomeAssistant(str(tmp_path))
+    loader.async_setup(hass)
+    client = Mock(spec=CelloClient)
+    client.login.return_value = [DATA]
+    client.active.return_value = [PARKED]
+    client.vehicles.return_value = [VEHICLE, "12340000"]
+    client.locations.return_value = {4: ("עיר", {2: "חוף", 6: "מרכז"}), 5: ("כפר", {0: "רחבי העיר"})}
+    client.tariffs.return_value = [{"ID": 5, "HourPrice": 7.0, "CategoryTypeName": "אורח"}]
+    events = []
+
+    def state(entity_id):
+        return hass.states.get(entity_id).state
+
+    async def action(name, **data):
+        return await hass.services.async_call("cello", name, data, blocking=True, return_response=True)
+
+    async def choose(kind, option):
+        await hass.services.async_call(
+            "select", "select_option", {"entity_id": "select.cello_" + kind, "option": option}, blocking=True
+        )
+
+    try:
+        await async_from_config_dict(
+            {"homeassistant": {"latitude": 32, "longitude": 35, "time_zone": "Asia/Jerusalem"}}, hass
+        )
+        hass.bus.async_listen("cello_expiring_soon", events.append)
+        with (
+            patch("custom_components.cello.config_flow.CelloClient", return_value=client),
+            patch("custom_components.cello.CelloClient", return_value=client),
+        ):
+            flow = await hass.config_entries.flow.async_init("cello", context={"source": "user"})
+            assert flow["step_id"] == "user"
+            flow = await hass.config_entries.flow.async_configure(
+                flow["flow_id"], {"phone": "0500000000", "registration": "local-client"}
+            )
+            assert flow["step_id"] == "code"
+            flow = await hass.config_entries.flow.async_configure(flow["flow_id"], {"code": "012345"})
+            assert flow["type"] == "create_entry"
+            entry = flow["result"]
+            await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.LOADED
+        assert dict(entry.data) == DATA
+        assert len(events) == 1
+        assert events[0].data["session_id"] == PARKED.id
+        assert state("sensor.cello_minutes_remaining") == "12"
+        assert state("sensor.cello_active_vehicle") == VEHICLE
+        assert state("binary_sensor.cello_parking_active") == "on"
+        assert state("binary_sensor.cello_expiring_soon") == "on"
+        assert state("sensor.cello_parking_ends") == "2026-01-15T10:12:00+00:00"
+        assert "7.0" in state("sensor.cello_tariff")
+        assert state("select.cello_city") == "עיר [4]"
+        assert state("select.cello_zone") == "חוף [2]"
+        assert (await action("get_parking"))["sessions"] == [PARKED.summary()]
+        assert len((await action("get_locations"))["cities"]) == 2
+        assert len((await action("get_locations", city_id=4))["zones"]) == 2
+        assert len((await action("get_tariffs"))["schedules"]) == 1
+        with pytest.raises(ServiceValidationError):
+            await action("get_tariffs", city_id=4)
+        with pytest.raises(ServiceValidationError):
+            await action("get_parking", config_entry_id="wrong")
+        with patch("custom_components.cello.fetch_catalog", AsyncMock(return_value={"עיר": {"אזור": []}})):
+            assert (await action("public_tariffs"))["cities"] == ["עיר"]
+        await choose("city", "כפר [5]")
+        assert state("select.cello_zone") == "רחבי העיר [0]"
+        assert "חוף" in state("sensor.cello_active_location")
+        await choose("city", "עיר [4]")
+        assert state("select.cello_zone") == "unknown"
+        await choose("zone", "מרכז [6]")
+        await choose("vehicle", "12340000")
+        assert state("binary_sensor.cello_parking_active") == "off"
+        assert state("sensor.cello_active_sessions") == "1"
+        await choose("vehicle", VEHICLE)
+        await hass.services.async_call(
+            "button", "press", {"entity_id": "button.cello_refresh"}, blocking=True
+        )
+        client.change.assert_not_awaited()
+        with pytest.raises(vol.Invalid):
+            await action("stop_parking", confirm=False)
+        with pytest.raises(ServiceValidationError):
+            await action("start_parking", confirm=True)
+        client.change.assert_not_awaited()
+        client.active.side_effect = [[PARKED], []]
+        result = await action("stop_parking", confirm=True, session_id=PARKED.id)
+        client.change.assert_awaited_once_with("stop_parking", VEHICLE, 4, 2, PARKED, None)
+        assert result["verified"] and result["parking"] is None
+        assert state("binary_sensor.cello_parking_active") == "off"
+        assert state("sensor.cello_minutes_remaining") == "unknown"
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        assert entry.state is ConfigEntryState.NOT_LOADED
+        with pytest.raises(ServiceValidationError):
+            await action("get_parking")
+    finally:
+        await hass.async_stop(force=True)
+
+
+def test_service_metadata_and_translation_parity():
+    component = ROOT / "custom_components" / "cello"
+    meta = yaml.safe_load((component / "services.yaml").read_text())
+    for lang in ("he", "en"):
+        strings = yaml.safe_load((component / "translations" / f"{lang}.json").read_text())
+        assert set(meta) == set(strings["services"])
+        for name in meta:
+            assert set(meta[name]["fields"]) == set(strings["services"][name]["fields"])

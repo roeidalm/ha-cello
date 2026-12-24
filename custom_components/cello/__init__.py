@@ -1,0 +1,125 @@
+"""Home Assistant integration for Cello on-street parking in Israel."""
+
+from __future__ import annotations
+
+import voluptuous as vol
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.typing import ConfigType
+
+from .api import AuthError, CelloClient, CelloError
+from .catalog import CatalogError, fetch_catalog
+from .const import DOMAIN
+from .coordinator import CelloCoordinator, CelloEntry
+
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.SELECT, Platform.BUTTON]
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+ACCOUNT = {vol.Optional("config_entry_id"): str}
+LOCATION = {vol.Optional("city_id"): cv.positive_int, vol.Optional("zone_id"): cv.positive_int}
+MUTATION = {**ACCOUNT, vol.Optional("vehicle"): str, vol.Required("confirm"): vol.All(bool, vol.IsTrue())}
+SESSION = {vol.Optional("session_id"): cv.positive_int}
+ACCEPT = {vol.Optional("accept_confirmation"): bool}
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register actions once, even if several accounts are loaded."""
+
+    def coordinator(call: ServiceCall) -> CelloCoordinator:
+        entries = [
+            e
+            for e in hass.config_entries.async_entries(DOMAIN)
+            if e.state is ConfigEntryState.LOADED
+            and ("config_entry_id" not in call.data or e.entry_id == call.data["config_entry_id"])
+        ]
+        if len(entries) != 1:
+            raise ServiceValidationError("Select one loaded Cello account using config_entry_id")
+        return entries[0].runtime_data
+
+    async def handle(call: ServiceCall) -> dict:
+        data = call.data
+        if call.service == "public_tariffs":
+            try:
+                catalog = await fetch_catalog(async_get_clientsession(hass))
+            except CatalogError as err:
+                raise HomeAssistantError("Public Cello prices are unavailable") from err
+            if "city" not in data:
+                return {"cities": list(catalog)}
+            if data["city"] not in catalog:
+                raise ServiceValidationError("Unknown public tariff city")
+            return {"zones": catalog[data["city"]]}
+        runtime = coordinator(call)
+        if call.service == "get_locations":
+            if "city_id" not in data:
+                return {"cities": [{"city_id": i, "name": c} for i, (c, _) in runtime.locations.items()]}
+            if data["city_id"] not in runtime.locations:
+                raise ServiceValidationError("Unknown city")
+            return {
+                "zones": [{"zone_id": i, "name": z} for i, z in runtime.locations[data["city_id"]][1].items()]
+            }
+        if call.service == "get_tariffs":
+            city = data.get("city_id", runtime.city_id)
+            zone = data.get("zone_id", runtime.zone_id)
+            if (
+                ("city_id" in data) != ("zone_id" in data)
+                or city not in runtime.locations
+                or zone not in runtime.locations[city][1]
+            ):
+                raise ServiceValidationError("Select a city and matching zone")
+            try:
+                return {"schedules": await runtime.client.tariffs(city, zone)}
+            except AuthError as err:
+                runtime.entry.async_start_reauth(hass)
+                raise HomeAssistantError("Sign in to Cello again") from err
+            except CelloError as err:
+                raise HomeAssistantError(str(err)) from err
+        if call.service == "get_parking":
+            await runtime.async_refresh()
+            if not runtime.last_update_success:
+                raise HomeAssistantError("Could not refresh Cello")
+            return {"sessions": [p.summary() for p in runtime.data], "vehicles": runtime.vehicles}
+        return await runtime.change(call.service, dict(data))
+
+    for name, schema in {
+        "start_parking": {**MUTATION, **LOCATION, **ACCEPT},
+        "stop_parking": {**MUTATION, **SESSION},
+        "extend_parking": {**MUTATION, **SESSION, **ACCEPT},
+        "get_parking": ACCOUNT,
+        "get_locations": {**ACCOUNT, vol.Optional("city_id"): cv.positive_int},
+        "get_tariffs": {**ACCOUNT, **LOCATION},
+        "public_tariffs": {vol.Optional("city"): str},
+    }.items():
+        hass.services.async_register(
+            DOMAIN,
+            name,
+            handle,
+            schema=vol.Schema(schema),
+            supports_response=SupportsResponse.ONLY
+            if name.startswith(("get_", "public_"))
+            else SupportsResponse.OPTIONAL,
+        )
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
+    client = CelloClient(async_get_clientsession(hass), **entry.data)
+    runtime = entry.runtime_data = CelloCoordinator(hass, entry, client)
+    entry.async_on_unload(runtime.dismiss)
+    await runtime.async_config_entry_first_refresh()
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(options_changed))
+    return True
+
+
+async def options_changed(hass: HomeAssistant, entry: CelloEntry) -> None:
+    runtime = entry.runtime_data
+    if runtime.last_update_success:
+        runtime.update_warnings(runtime.data)
+        runtime.async_update_listeners()
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

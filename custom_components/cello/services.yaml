@@ -1,0 +1,103 @@
+start_parking:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      selector:
+        text: {}
+    city_id:
+      selector:
+        number:
+          min: 0
+          mode: box
+    zone_id:
+      selector:
+        number:
+          min: 0
+          mode: box
+    confirm:
+      required: true
+      selector:
+        boolean: {}
+    accept_confirmation:
+      selector:
+        boolean: {}
+extend_parking:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      selector:
+        text: {}
+    session_id:
+      selector:
+        number:
+          min: 0
+          mode: box
+    confirm:
+      required: true
+      selector:
+        boolean: {}
+    accept_confirmation:
+      selector:
+        boolean: {}
+stop_parking:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      selector:
+        text: {}
+    session_id:
+      selector:
+        number:
+          min: 0
+          mode: box
+    confirm:
+      required: true
+      selector:
+        boolean: {}
+get_parking:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+get_locations:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    city_id:
+      selector:
+        number:
+          min: 0
+          mode: box
+get_tariffs:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    city_id:
+      selector:
+        number:
+          min: 0
+          mode: box
+    zone_id:
+      selector:
+        number:
+          min: 0
+          mode: box
+public_tariffs:
+  fields:
+    city:
+      selector:
+        text: {}

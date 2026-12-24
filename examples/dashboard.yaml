@@ -1,0 +1,160 @@
+title: Cello
+views:
+  - title: חניה
+    path: parking
+    icon: mdi:parking
+    cards:
+      - type: vertical-stack
+        cards:
+          - type: entities
+            title: החניה שלי
+            show_header_toggle: false
+            entities:
+              - entity: select.cello_vehicle
+                name: רכב לביצוע פעולות
+              - type: button
+                name: עדכון מ־Cello
+                icon: mdi:refresh
+                action_name: רענון
+                tap_action:
+                  action: perform-action
+                  perform_action: button.press
+                  target:
+                    entity_id: button.cello_refresh
+          - type: markdown
+            content: |-
+              {% set active = states('binary_sensor.cello_parking_active') %}
+              {% set end = as_timestamp(states('sensor.cello_parking_ends'), none) %}
+              {% if active == 'on' %}
+              {% if is_state('binary_sensor.cello_expiring_soon', 'on') %}
+              ## החניה עומדת להסתיים
+              {% else %}
+              ## חניה פעילה
+              {% endif %}
+              {% if end is not none and end > as_timestamp(now()) %}
+              **עד {{ end | timestamp_custom('%H:%M') }}**{% if has_value('sensor.cello_minutes_remaining') %} · נותרו {{ states('sensor.cello_minutes_remaining') }} דקות{% endif %}
+              {% elif end is not none %}
+              מועד הסיום חלף. יש לרענן ולוודא שהחניה בתוקף.
+              {% else %}
+              שעת הסיום עדיין אינה ידועה.
+              {% endif %}
+              {% elif active == 'off' %}
+              ## אין חניה פעילה
+              לפני הפעלה יש לבדוק את הרכב, האזור והשילוט במקום.
+              {% else %}
+              ## מצב החניה אינו זמין
+              יש לרענן ולבדוק ישירות מול Cello לפני כל פעולה.
+              {% endif %}
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: binary_sensor.cello_parking_active
+                state: "on"
+            card:
+              type: vertical-stack
+              cards:
+                - type: entities
+                  show_header_toggle: false
+                  entities:
+                    - entity: sensor.cello_active_vehicle
+                      name: רכב בחניה
+                    - entity: sensor.cello_active_location
+                      name: מקום החניה
+                    - entity: sensor.cello_parking_starts
+                      name: תחילת החניה
+                    - entity: sensor.cello_parking_ends
+                      name: סיום צפוי
+                    - entity: sensor.cello_parking_amount
+                      name: סכום לפי Cello
+                - type: horizontal-stack
+                  cards:
+                    - type: button
+                      icon: mdi:timer-plus-outline
+                      icon_height: 36px
+                      name: הארכת חניה
+                      tap_action:
+                        action: perform-action
+                        perform_action: cello.extend_parking
+                        data:
+                          confirm: true
+                        confirmation:
+                          text: להאריך את החניה של הרכב שנבחר? ייתכן חיוב נוסף. יש לוודא שהארכה מותרת במקום.
+                          confirm_text: להאריך
+                          dismiss_text: ביטול
+                    - type: button
+                      icon: mdi:stop-circle-outline
+                      icon_height: 36px
+                      name: סיום חניה
+                      tap_action:
+                        action: perform-action
+                        perform_action: cello.stop_parking
+                        data:
+                          confirm: true
+                        confirmation:
+                          text: לסיים עכשיו את החניה של הרכב שנבחר? מרגע הסיום הרכב לא יהיה מכוסה בתשלום.
+                          confirm_text: לסיים עכשיו
+                          dismiss_text: ביטול
+      - type: vertical-stack
+        cards:
+          - type: entities
+            title: בחירת מקום לחניה
+            show_header_toggle: false
+            entities:
+              - entity: select.cello_city
+                name: עיר
+              - entity: select.cello_zone
+                name: אזור
+          - type: markdown
+            title: תעריפים באזור שנבחר
+            content: |-
+              {% set schedules = state_attr('sensor.cello_tariff', 'schedules') or [] %}
+              {% if is_state('sensor.cello_tariff', 'unavailable') or not schedules %}
+              אין כרגע פירוט תעריפים לאזור זה. יש לבדוק את המחיר לפני הפעלה.
+              {% else %}
+              {% for s in schedules %}
+              **{{ (s.get('CategoryTypeName') or 'תעריף') | e }}** · {{ (s.get('days') or '') | e }}{% if s.get('BeginAt') and s.get('EndAt') %} · {{ s.BeginAt }}–{{ s.EndAt }}{% endif %}
+
+              {% if s.get('HourPrice') is not none %}{{ s.HourPrice }} ₪ לשעה{% else %}לא צוין מחיר לשעה{% endif %}{% if s.get('FirstHourPrice') is not none and s.FirstHourPrice != s.get('HourPrice') %} · {{ s.FirstHourPrice }} ₪ לשעה הראשונה{% endif %}
+
+              {% if s.get('MaxTimeDescription') %}זמן מרבי {{ s.MaxTimeDescription | e }}{% elif s.get('ParkingMaxTime') %}זמן מרבי {{ s.ParkingMaxTime }} דקות{% endif %}
+              {% if s.get('FreeTimeDescription') %}{{ s.FreeTimeDescription | e }}{% endif %}
+              {% if s.get('ExtraText') %}{{ s.ExtraText | e }}{% endif %}
+
+              {% endfor %}
+              המחיר בפועל תלוי בזכאות ובשעות החניה. יש לבדוק גם את השילוט.
+              {% endif %}
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: binary_sensor.cello_parking_active
+                state: "off"
+              - condition: state
+                entity: select.cello_vehicle
+                state_not: ["unknown", "unavailable"]
+              - condition: state
+                entity: select.cello_city
+                state_not: ["unknown", "unavailable"]
+              - condition: state
+                entity: select.cello_zone
+                state_not: ["unknown", "unavailable"]
+            card:
+              type: vertical-stack
+              cards:
+                - type: markdown
+                  content: >-
+                    **רכב {{ states('select.cello_vehicle') | e }}**
+                    · {{ states('select.cello_city') | e }}
+                    · {{ states('select.cello_zone') | e }}
+                - type: button
+                  icon: mdi:parking
+                  icon_height: 36px
+                  name: הפעלת חניה
+                  tap_action:
+                    action: perform-action
+                    perform_action: cello.start_parking
+                    data:
+                      confirm: true
+                    confirmation:
+                      text: להפעיל חניה בתשלום לרכב, לעיר ולאזור שנבחרו? יש לבדוק את הבחירה ואת התעריף לפני האישור.
+                      confirm_text: להפעיל חניה
+                      dismiss_text: ביטול

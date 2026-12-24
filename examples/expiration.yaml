@@ -1,0 +1,18 @@
+alias: Cello – תזכורת לטלפון לפני סיום חניה
+description: שליחת התראה לכל רכב שמתקרב לסיום החניה, ללא הארכה אוטומטית.
+mode: queued
+triggers:
+  - trigger: event
+    event_type: cello_expiring_soon
+actions:
+  # החליפו בשם הפעולה המלא של הטלפון שלכם.
+  - action: notify.mobile_app_replace_me
+    data:
+      title: החניה עומדת להסתיים
+      message: >-
+        {% set parking = trigger.event.data %}
+        החניה לרכב שמספרו מסתיים ב־{{ (parking.vehicle | string)[-3:] }}
+        צפויה להסתיים בשעה {{ as_datetime(parking.ends).strftime('%H:%M') }}.
+        אם הרכב עדיין במקום, יש לבדוק אם אפשר להאריך את החניה.
+      data:
+        tag: "cello-{{ trigger.event.data.config_entry_id }}-{{ trigger.event.data.session_id }}"

@@ -1,0 +1,242 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sign in to Cello",
+        "description": "Enter your Israeli mobile number to receive an SMS code. Leave the registration field blank if you installed `cello_registration.txt` next to `configuration.yaml` or you're signing in again.",
+        "data": {
+          "phone": "Mobile number",
+          "registration": "Client registration code"
+        }
+      },
+      "code": {
+        "title": "Verify your mobile number",
+        "description": "Enter the six digits Cello sent by SMS. To request another code, close this window and start again.",
+        "data": {
+          "code": "SMS verification code"
+        }
+      },
+      "account": {
+        "title": "Choose a Cello account",
+        "description": "Several accounts use this number. Select the customer number for the account to manage.",
+        "data": {
+          "customer_id": "Customer number"
+        }
+      }
+    },
+    "error": {
+      "invalid_phone": "Enter a valid Israeli mobile number starting with 05 or +9725.",
+      "registration_required": "Enter the client registration code or install a readable cello_registration.txt file next to configuration.yaml.",
+      "sms_failed": "Cello could not send the SMS. Check the mobile number and registration code and try again later.",
+      "invalid_code": "Enter all six digits of the code.",
+      "invalid_auth": "Cello rejected the code. Check the latest SMS or restart setup if the code has expired.",
+      "cannot_connect": "Could not verify the code with Cello. Try again later.",
+      "invalid_account": "Choose one of the listed accounts."
+    },
+    "abort": {
+      "no_accounts": "Cello returned no accounts for this number.",
+      "already_configured": "This Cello account is already configured.",
+      "already_in_progress": "Setup is already in progress for this Cello account.",
+      "wrong_account": "This mobile number does not match the original Cello account. Sign in again with the original number.",
+      "reauth_successful": "Signed in to Cello again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Parking reminder",
+        "description": "Choose how many minutes before parking ends to trigger the reminder.",
+        "data": {
+          "warning_minutes": "Minutes before parking ends"
+        }
+      }
+    },
+    "error": {
+      "invalid_minutes": "Enter a whole number from 1 to 60."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "parking_starts": {
+        "name": "Parking starts"
+      },
+      "parking_ends": {
+        "name": "Parking ends"
+      },
+      "minutes_remaining": {
+        "name": "Minutes remaining"
+      },
+      "active_vehicle": {
+        "name": "Active vehicle"
+      },
+      "active_location": {
+        "name": "Active location"
+      },
+      "active_sessions": {
+        "name": "Active sessions"
+      },
+      "parking_amount": {
+        "name": "Parking amount"
+      },
+      "tariff": {
+        "name": "Tariff"
+      }
+    },
+    "binary_sensor": {
+      "parking_active": {
+        "name": "Parking active"
+      },
+      "expiring_soon": {
+        "name": "Expiring soon"
+      }
+    },
+    "select": {
+      "vehicle": {
+        "name": "Vehicle"
+      },
+      "city": {
+        "name": "City"
+      },
+      "zone": {
+        "name": "Zone"
+      }
+    },
+    "button": {
+      "refresh": {
+        "name": "Refresh"
+      }
+    }
+  },
+  "services": {
+    "start_parking": {
+      "name": "Start parking",
+      "description": "Starts paid street parking. Provide both location IDs or use the selectors.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "vehicle": {
+          "name": "Vehicle",
+          "description": "Plate as listed in Cello. Defaults to the selected vehicle."
+        },
+        "city_id": {
+          "name": "City ID",
+          "description": "Use get_locations to find the numeric city ID."
+        },
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Use a zone ID from get_locations for this city, not the street sign code."
+        },
+        "confirm": {
+          "name": "Confirm action",
+          "description": "Required. May incur charges or end coverage."
+        },
+        "accept_confirmation": {
+          "name": "Accept additional prompt",
+          "description": "Only after reviewing the Cello prompt for the same action in the last 90 seconds."
+        }
+      }
+    },
+    "extend_parking": {
+      "name": "Extend parking",
+      "description": "Requests an extension at the active location, subject to Cello approval.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "vehicle": {
+          "name": "Vehicle",
+          "description": "Plate as listed in Cello. Defaults to the selected vehicle."
+        },
+        "session_id": {
+          "name": "Session ID",
+          "description": "Restrict the request to this active session."
+        },
+        "confirm": {
+          "name": "Confirm action",
+          "description": "Required. May incur charges or end coverage."
+        },
+        "accept_confirmation": {
+          "name": "Accept additional prompt",
+          "description": "Only after reviewing the Cello prompt for the same action in the last 90 seconds."
+        }
+      }
+    },
+    "stop_parking": {
+      "name": "Stop parking",
+      "description": "Stops the active session for the chosen vehicle.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "vehicle": {
+          "name": "Vehicle",
+          "description": "Plate as listed in Cello. Defaults to the selected vehicle."
+        },
+        "session_id": {
+          "name": "Session ID",
+          "description": "Restrict the request to this active session."
+        },
+        "confirm": {
+          "name": "Confirm action",
+          "description": "Required. May incur charges or end coverage."
+        }
+      }
+    },
+    "get_parking": {
+      "name": "Get parking",
+      "description": "Refreshes registered vehicles’ active street sessions.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        }
+      }
+    },
+    "get_locations": {
+      "name": "Get locations",
+      "description": "Lists cities or the zones of one city.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "city_id": {
+          "name": "City ID",
+          "description": "Use get_locations to find the numeric city ID."
+        }
+      }
+    },
+    "get_tariffs": {
+      "name": "Get tariffs",
+      "description": "Returns schedules for a city and zone, or the selected destination.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "city_id": {
+          "name": "City ID",
+          "description": "Use get_locations to find the numeric city ID."
+        },
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Use a zone ID from get_locations for this city, not the street sign code."
+        }
+      }
+    },
+    "public_tariffs": {
+      "name": "Public tariffs",
+      "description": "Lists city names or reference schedules from the public Cello website.",
+      "fields": {
+        "city": {
+          "name": "City name",
+          "description": "Exact name in the public catalog. Leave empty to list cities."
+        }
+      }
+    }
+  }
+}

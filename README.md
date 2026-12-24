@@ -1,0 +1,73 @@
+# Cello Parking for Home Assistant
+
+Monitor Israeli on-street parking, choose a vehicle and zone, review tariffs and get an expiry reminder. This unofficial integration talks to Cello over HTTPS. It needs an existing account, an authorized client registration value and SMS verification. No phone app or desktop bridge is needed for polling.
+
+[Add to HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=roeidalm&repository=ha-cello&category=integration) · [Dashboard and phone notifications](examples/README.md) · [Privacy](SECURITY.md)
+
+## חניה בכחול־לבן עם סלו
+
+הרכיב מציג חניות פעילות בחשבון, כולל חניה שהתחילה מחוץ ל־Home Assistant. אפשר לבחור רכב, עיר ואזור, לעיין בתעריפים ולהפעיל אוטומציות. הרכיב עוסק בחניה ברחוב. חניונים, תשלומי כבישי אגרה ושינוי מסלול המנוי מחוץ לתחום הרכיב.
+
+**מה נבדק** — כניסה ישירות מ־Home Assistant באמצעות SMS, קריאת החניה הפעילה, רשימת הרכבים, המיקומים והתעריפים נבדקו מול השירות. הפעלה, הארכה וסיום נבדקו מול תגובות מדומות בלבד. פעולות אלה עשויות לחייב בתשלום או להפסיק את כיסוי החניה. עד לאימות מול החשבון שלכם, שמרו דרך חלופית לניהול חניה. היכולת להאריך תלויה בתנאי המקום ובתשובת Cello. אין הארכה אוטומטית כברירת מחדל.
+
+### התקנה
+
+נדרש Home Assistant מגרסה 2026.2. נדרש גם ערך רישום לקוח המתאים ל־Cello. זהו פרמטר לרישום הלקוח מול השירות, הנדרש עוד לפני שליחת מסרון. השיגו אותו ממקור מורשה ושמרו אותו באופן פרטי. המאגר וקובץ ההתקנה הציבורי אינם כוללים את הערך. קוד ה־SMS מתקבל בנפרד.
+
+1. פתחו את [הרכיב ב־HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=roeidalm&repository=ha-cello&category=integration). לחלופין הוסיפו את `https://github.com/roeidalm/ha-cello` תחת **Custom repositories** מסוג **Integration**, ואז התקינו את **Cello Parking**. בהתקנה ידנית העתיקו את `custom_components/cello` לתיקיית `custom_components` בשרת.
+2. הפעילו מחדש את Home Assistant. אם יש לכם קובץ פרטי בשם `cello_registration.txt`, אפשר להניח אותו לצד `configuration.yaml` או להזין את התוכן שלו בשדה הרישום במסך ההתחברות.
+3. בהגדרות ← מכשירים ושירותים ← הוספת אינטגרציה, חפשו **Cello**. הזינו את מספר הטלפון, המתינו ל־SMS והזינו את שש הספרות. אם מופיעים מספר חשבונות, בחרו בחשבון המתאים.
+4. ודאו שמספר הרכב, העיר ושעת סיום החניה תואמים לנתוני Cello. בחרו את זמן התזכורת דרך הגדרות האינטגרציה. שעת התצוגה בלוח תלויה באזור הזמן שהוגדר בשרת, ומומלץ לבחור `Asia/Jerusalem`.
+5. הוסיפו את [לוח החניה](examples/dashboard.yaml) ואת [האוטומציה האופציונלית לנייד](examples/expiration.yaml) לפי [מדריך הדוגמאות](examples/README.md). הלוח משתמש בכרטיסים המובנים.
+
+### שימוש יום־יומי
+
+חניה פעילה נבדקת כל דקה. כפתור הרענון מעדכן גם את רשימת הרכבים, הערים והתעריפים. בעת טעינה הרכיב בוחר בחניה פעילה קיימת אם יש כזו. אפשר לשנות את עיר היעד ואת האזור בלי לשנות חניה קיימת. בחירת יעד נשמרת בזיכרון עד לטעינה מחדש. הארכה וסיום מתייחסים למקום שבו הרכב הנבחר חונה בפועל.
+
+| ישות | שימוש |
+| --- | --- |
+| `binary_sensor.cello_parking_active` | האם לרכב הנבחר יש חניה פתוחה לפי השרת |
+| `sensor.cello_parking_starts` · `sensor.cello_parking_ends` | זמני התחלה וסיום |
+| `sensor.cello_minutes_remaining` | זמן שנותר לפי שעון השרת, בעיגול למעלה |
+| `binary_sensor.cello_expiring_soon` | חלון התזכורת לרכב הנבחר |
+| `sensor.cello_active_location` · `sensor.cello_active_vehicle` | מקום ורכב בחניה הפעילה |
+| `sensor.cello_parking_amount` | הסכום ש־Cello מדווחת עבור החניה. החיוב הסופי עשוי להשתנות |
+| `sensor.cello_active_sessions` | מספר החניות הפתוחות בכל החשבון. המאפיין `sessions` כולל את פירוט החניות |
+| `select.cello_vehicle` · `select.cello_city` · `select.cello_zone` | בחירת רכב ומיקום |
+| `sensor.cello_tariff` | במאפיין `schedules` מופיעים ימים, שעות, קטגוריות, מחירים וזמנים מרביים. `active_rate` מכיל התאמה לפי מזהה התעריף של החניה הנוכחית אם זמין |
+| `button.cello_refresh` | עדכון מיידי |
+
+ברירת המחדל היא תזכורת 15 דקות לפני הסיום. אפשר להגדיר 1–60 דקות. התראה במרכז ההתראות של Home Assistant ואירוע `cello_expiring_soon` נוצרים לכל חניה שנכנסת לחלון, גם אם רכב אחר נבחר. אחרי אישור הארכה למועד מאוחר יותר או סיום החניה ההתראה הקודמת מוסרת. בחיבור רשת לקוי או כשהשרת כבוי, התראה יכולה להתעכב או להחמיץ את המועד. אם הנתונים אינם זמינים, בדקו ישירות מול Cello.
+
+### פעולות לאוטומציות
+
+אפשר לבדוק פעולות דרך כלי הפיתוח. כאשר כמה חשבונות טעונים, ציינו `config_entry_id`. פעולות קריאה מחזירות תשובה, ובאוטומציות יש להגדיר `response_variable`.
+
+```yaml
+- action: cello.get_parking
+  response_variable: parking
+- action: cello.get_locations
+  response_variable: locations
+```
+
+* `cello.get_parking` מרעננת את המצב ומחזירה `vehicles` ו־`sessions`.
+* `cello.get_locations` מחזירה ערים, או את האזורים בעיר לפי `city_id`. בסוגריים המרובעים בבוררים מופיעים המזהים הפנימיים. המספר המופיע בשלט עשוי להיות שונה.
+* `cello.get_tariffs` מחזירה תעריפים לפי הבחירה או צמד המזהים `city_id` ו־`zone_id`. בדקו את סוג התעריף, הזכאות והשילוט במקום. `cello.public_tariffs` קוראת בנפרד את [המחירון הציבורי](https://www.cello-app.com/prices/) ומחזירה שמות ערים, או את פרטי העיר לפי השם המדויק בשדה `city`.
+* `cello.start_parking` מפעילה חניה לרכב ולמיקום שנבחרו. ניתן להעביר מספר רישוי כמחרוזת בשדה `vehicle` וכן שני מזהי מיקום יחד.
+* `cello.extend_parking` מבקשת הארכה לחניה קיימת. הרכיב מוודא ששעת הסיום נדחתה. הוא אינו מסיים ומפעיל מחדש את החניה.
+* `cello.stop_parking` מבקשת לסיים את החניה הפעילה. בהארכה ובסיום אפשר להגביל את הבקשה לרכב ולחניה מסוימים באמצעות `vehicle` ו־`session_id`. מומלץ לעשות זאת בכל אוטומציה.
+
+כל שינוי דורש `confirm: true`. אם Cello מבקשת אישור נוסף, קראו את ההודעה ורק אם אתם מסכימים שלחו שוב את אותה פעולה עם `accept_confirmation: true` בתוך 90 שניות. אין לאשר הצעה נוספת באופן אוטומטי. לאחר בקשת שינוי הרכיב קורא את המצב מחדש. אם לא התקבל אישור לשינוי, בדקו את החניה לפני פעולה נוספת. הרכיב חוסם בקשה זהה למשך דקה אחרי הצלחה, ומונע ניסיון חוזר מיידי במקרה של תוצאה לא ודאית.
+
+## Development
+
+The test suite uses synthetic accounts and mocked parking requests. It includes a Home Assistant bootstrap test with the real configuration flow and action registry. Use Python 3.13 in a virtual environment.
+
+```sh
+python -m pip install -r requirements_dev.txt
+python -m pytest -q
+ruff check custom_components scripts tests
+python scripts/package.py
+```
+
+Extract the resulting ZIP into the Home Assistant configuration directory. It contains only the integration. No private registration file, session, or development workspace is needed on the server after sign-in. Keep a private copy of the client registration value for future setup. This integration is independent of Cello and uses an unofficial interface that may change.

@@ -1,0 +1,251 @@
+"""Exercise parking writes and expiry handling with synthetic data and no network."""
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timedelta
+from unittest.mock import Mock
+
+import pytest
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.update_coordinator import UpdateFailed
+
+from custom_components.cello import coordinator
+from custom_components.cello.api import (
+    ISRAEL,
+    AuthError,
+    CelloClient,
+    CelloError,
+    ConfirmationNeeded,
+    Parking,
+)
+
+NOW = datetime(2026, 1, 8, 11, 30, tzinfo=ISRAEL)
+CAR = "00000001"
+OTHER = "00000002"
+SESSION = Parking(987, CAR, 5, 12, "חוף", NOW - timedelta(hours=2), NOW + timedelta(hours=1), NOW, 14.0, 2)
+EXTENDED = replace(SESSION, end=SESSION.end + timedelta(hours=1))
+CONFIRM = {"confirm": True}
+ACCEPT = {**CONFIRM, "accept_confirmation": True}
+
+
+@pytest.fixture
+def parking(monkeypatch):
+    monkeypatch.setattr(coordinator, "persistent_notification", Mock())
+    client = Mock(spec=CelloClient)
+    client.active.return_value = [SESSION]
+    client.vehicles.return_value = [CAR, OTHER]
+    client.locations.return_value = {5: ("עיר", {12: "חוף", 13: "מרכז"}), 8: ("עיר אחרת", {20: "פארק"})}
+    client.tariffs.return_value = []
+    entry = Mock(entry_id="test-account", options={"warning_minutes": 10})
+    obj = coordinator.CelloCoordinator(Mock(), entry, client)
+    obj.vehicles, obj.locations = client.vehicles.return_value, client.locations.return_value
+    obj.vehicle, obj.city_id, obj.zone_id = CAR, 5, 12
+    obj.data = [SESSION]
+    return obj
+
+
+@pytest.mark.parametrize("confirm", [False, None, 1, "true"])
+async def test_only_explicit_confirmation_authorizes_writes(parking, confirm):
+    with pytest.raises(ServiceValidationError):
+        await parking.change("stop_parking", {"confirm": confirm})
+    parking.client.active.assert_not_awaited()
+    parking.client.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("shown", "remote", "action", "args"),
+    [
+        ([], [SESSION], "start_parking", {}),
+        ([SESSION], [], "start_parking", {}),
+        ([], [], "start_parking", {"vehicle": "not-registered"}),
+        ([], [], "start_parking", {"zone_id": 13}),
+        ([], [], "start_parking", {"city_id": 8, "zone_id": 12}),
+        ([], [SESSION], "stop_parking", {}),
+        ([SESSION], [], "stop_parking", {}),
+        ([SESSION], [SESSION], "stop_parking", {"session_id": 988}),
+        ([SESSION], [replace(SESSION, id=988)], "stop_parking", {}),
+        ([SESSION], [EXTENDED], "extend_parking", {}),
+        ([SESSION], [replace(SESSION, zone_id=13)], "extend_parking", {}),
+        ([SESSION], [replace(SESSION, server_time=SESSION.end)], "extend_parking", {}),
+        ([SESSION], [SESSION, replace(SESSION, id=988)], "extend_parking", {}),
+    ],
+)
+async def test_never_write_on_stale_ambiguous_or_invalid_target(parking, shown, remote, action, args):
+    parking.data = shown
+    parking.client.active.return_value = remote
+    with pytest.raises(ServiceValidationError):
+        await parking.change(action, {**CONFIRM, **args})
+    parking.client.change.assert_not_awaited()
+
+
+async def test_extend_uses_actual_location_and_blocks_double_tap(parking):
+    await parking.choose("city", 8)
+    assert parking.zone_id == 20
+    parking.client.active.side_effect = [[SESSION], [EXTENDED], [EXTENDED], [EXTENDED]]
+    result = await parking.change("extend_parking", CONFIRM)
+    assert result["verified"] and result["parking"] == EXTENDED.summary()
+    with pytest.raises(ServiceValidationError):
+        await parking.change("extend_parking", CONFIRM)
+    parking.client.change.assert_awaited_once_with("extend_parking", CAR, 5, 12, SESSION, None)
+
+
+async def test_in_flight_write_rejected_and_stop_verified(parking):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args):
+        started.set()
+        await release.wait()
+
+    parking.client.active.side_effect = [[SESSION], []]
+    parking.client.change.side_effect = delayed
+    async with asyncio.timeout(2):
+        first = asyncio.create_task(parking.change("stop_parking", CONFIRM))
+        try:
+            await started.wait()
+            with pytest.raises(ServiceValidationError):
+                await parking.change("stop_parking", CONFIRM)
+        finally:
+            release.set()
+            result = await first
+    assert result["verified"] and result["parking"] is None and parking.selected is None
+    parking.client.change.assert_awaited_once_with("stop_parking", CAR, 5, 12, SESSION, None)
+
+
+async def test_tap_during_poll_cannot_stop_a_replacement_session(parking):
+    """An earlier tap refers to the session visible before the poll completes."""
+    polling, release = asyncio.Event(), asyncio.Event()
+    replacement = replace(SESSION, id=988)
+
+    async def read_replacement():
+        polling.set()
+        await release.wait()
+        return [replacement]
+
+    async def poll():
+        parking.async_set_updated_data(await parking._async_update_data())
+
+    parking.client.active.side_effect = read_replacement
+    async with asyncio.timeout(2):
+        pending_poll = asyncio.create_task(poll())
+        await polling.wait()
+        assert parking.selected == SESSION
+        tap = asyncio.create_task(parking.change("stop_parking", CONFIRM))
+        await asyncio.sleep(0)
+        release.set()
+        await pending_poll
+        with pytest.raises(ServiceValidationError):
+            await tap
+    assert parking.selected == replacement
+    parking.client.change.assert_not_awaited()
+
+
+async def test_server_confirmation_is_one_use_and_bound_to_action_vehicle_and_place(parking, monkeypatch):
+    now = 1000
+    monkeypatch.setattr(coordinator, "monotonic", lambda: now)
+    parking.data = []
+    parking.client.active.return_value = []
+    parking.client.change.side_effect = [ConfirmationNeeded("Review offer", "test-code"), None]
+    with pytest.raises(ServiceValidationError, match="Review offer") as exc:
+        await parking.change("start_parking", CONFIRM)
+    assert "test-code" not in str(exc.value)
+    for args in ({"vehicle": OTHER}, {"city_id": 5, "zone_id": 13}):
+        with pytest.raises(ServiceValidationError):
+            await parking.change("start_parking", {**ACCEPT, **args})
+    parking.client.change.assert_awaited_once_with("start_parking", CAR, 5, 12, None, None)
+    parking.client.active.side_effect = [[], [SESSION]]
+    result = await parking.change("start_parking", ACCEPT)
+    assert result["verified"] and result["parking"] == SESSION.summary()
+    parking.client.change.assert_awaited_with("start_parking", CAR, 5, 12, None, "test-code")
+    # The same code cannot be reused after the duplicate guard expires but before its own deadline.
+    now += 61
+    parking.data = []
+    parking.client.active.side_effect = None
+    with pytest.raises(ServiceValidationError):
+        await parking.change("start_parking", ACCEPT)
+    assert parking.client.change.await_count == 2
+
+
+async def test_decline_mismatched_or_expired_confirmation(parking, monkeypatch):
+    now = 1000
+    monkeypatch.setattr(coordinator, "monotonic", lambda: now)
+    parking.client.change.side_effect = ConfirmationNeeded("Review offer", 42)
+    with pytest.raises(ServiceValidationError, match="Review offer"):
+        await parking.change("extend_parking", CONFIRM)
+    with pytest.raises(ServiceValidationError):
+        await parking.change("stop_parking", ACCEPT)
+    now += 91
+    with pytest.raises(ServiceValidationError):
+        await parking.change("extend_parking", ACCEPT)
+    parking.client.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize("after", [[SESSION], [], [replace(EXTENDED, zone_id=13)], CelloError("offline")])
+async def test_unverified_write_cannot_retry_immediately(parking, after):
+    parking.client.active.side_effect = [[SESSION], after]
+    with pytest.raises(HomeAssistantError):
+        await parking.change("extend_parking", CONFIRM)
+    if isinstance(after, CelloError):
+        assert not parking.last_update_success
+    with pytest.raises(ServiceValidationError):
+        await parking.change("extend_parking", CONFIRM)
+    parking.client.change.assert_awaited_once()
+    assert parking.client.active.await_count == 2
+
+
+async def test_interrupted_post_verified_from_server_without_retry(parking):
+    parking.client.change.side_effect = CelloError("request timed out")
+    parking.client.active.side_effect = [[SESSION], [EXTENDED]]
+    result = await parking.change("extend_parking", CONFIRM)
+    assert result["verified"] and parking.selected == EXTENDED
+    parking.client.change.assert_awaited_once()
+
+
+async def test_expired_authorization_triggers_reauth_without_writes(parking):
+    parking.client.active.side_effect = AuthError()
+    with pytest.raises(HomeAssistantError):
+        await parking.change("stop_parking", CONFIRM)
+    parking.entry.async_start_reauth.assert_called_once_with(parking.hass)
+    parking.client.change.assert_not_awaited()
+    with pytest.raises(ConfigEntryAuthFailed):
+        await parking._async_update_data()
+    parking.client.active.side_effect = CelloError("offline")
+    with pytest.raises(UpdateFailed):
+        await parking._async_update_data()
+
+
+async def test_warnings_cover_other_vehicles_even_without_tariffs_and_reset_on_extension(parking):
+    other = replace(SESSION, id=988, vehicle=OTHER, end=NOW + timedelta(minutes=10))
+    parking.client.active.return_value = [SESSION, other]
+    parking.client.tariffs.side_effect = CelloError("no rates")
+    parking.data = await parking._async_update_data()
+    assert parking.selected == SESSION and parking.schedules is None
+    parking.update_warnings([SESSION, other])
+    notifications = coordinator.persistent_notification
+    notifications.async_create.assert_called_once()
+    assert OTHER in notifications.async_create.call_args.args[1]
+    parking.hass.bus.async_fire.assert_called_once_with(
+        "cello_expiring_soon", {"config_entry_id": "test-account", **other.summary()}
+    )
+    parking.update_warnings([SESSION, replace(other, end=NOW + timedelta(minutes=40))])
+    notifications.async_dismiss.assert_called_once_with(parking.hass, "cello_test-account_988")
+    parking.update_warnings(
+        [replace(other, end=NOW + timedelta(minutes=40), server_time=NOW + timedelta(minutes=31))]
+    )
+    assert notifications.async_create.call_count == 2
+    parking.dismiss()
+    parking.dismiss()
+    assert notifications.async_dismiss.call_count == 2
+
+
+async def test_external_parking_follows_city_until_manual_choice(parking):
+    parking.data = []
+    parking.city_id = None
+    parking.zone_id = None
+    parking.data = await parking._async_update_data()
+    assert (parking.city_id, parking.zone_id) == (5, 12)
+    parking.client.tariffs.assert_awaited_with(5, 12)
+    await parking.choose("city", 8)
+    parking.data = await parking._async_update_data()
+    assert parking.selected == SESSION
+    assert (parking.city_id, parking.zone_id) == (8, 20)
+    parking.client.tariffs.assert_awaited_with(8, 20)
