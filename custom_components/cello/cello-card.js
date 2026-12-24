@@ -63,6 +63,29 @@ function nextRate(p) {
   return p.rates.find((r) => r.weekday === weekday)?.price ?? p.price;
 }
 const isoTime = (val) => (val?.includes("T") ? clock(val) : val?.slice(0, 5) || "—");
+const detectionSwitch = "switch.cello_parking_detection";
+const detectionText = {
+  off: "כבוי",
+  phone_missing: "אין חיבור לאייפון המקושר",
+  permission: "יש לבדוק את הרשאת המיקום באייפון",
+  waiting_gps: "ממתין למיקום עדכני",
+  poor_accuracy: "המיקום אינו מדויק מספיק",
+  waiting_activity: "ממתין לעדכון תנועה",
+  monitoring: "ממתין לזיהוי הגעה או יציאה",
+  arrival: "הגעה אפשרית לחניה",
+  departure: "יציאה אפשרית מהחניה",
+  demo_arrival: "ממתין לתשובה להתראת בדיקה על הגעה",
+  demo_departure: "ממתין לתשובה להתראת בדיקה על יציאה",
+  ambiguous: "נמצאו כמה אזורים אפשריים",
+  unknown: "לא ניתן לזהות אזור בוודאות",
+  accepted_arrival: "התקבל משוב חיובי על הגעה",
+  accepted_departure: "התקבל משוב חיובי על יציאה",
+  dismissed: "התקבל משוב שלילי",
+  expired: "זמן התגובה חלף",
+  error: "בדיקת הזיהוי נכשלה",
+  checking: "בודק את האזור מול Cello…",
+};
+const accuracy = (m) => (Number.isFinite(m) && m > 0 ? `כ־${Math.round(m)} מ׳` : "—");
 
 class CelloParkingCard extends HTMLElement {
   constructor() {
@@ -93,6 +116,7 @@ class CelloParkingCard extends HTMLElement {
       this.startData = null;
       this.suggestion = null;
       this.extension = null;
+      this.detectionCar = null;
       this.sheet.replaceChildren();
       this.paint();
     });
@@ -201,7 +225,10 @@ class CelloParkingCard extends HTMLElement {
     } catch (err) {
       const message = err.message || String(err);
       if (this.dialog.open) {
-        if (this.available("review_offer") && !this.sheet.querySelector("[name=reference]")) {
+        if (
+          this.available("review_offer") &&
+          !this.sheet.querySelector('[name=reference], [data-do^="detect"]')
+        ) {
           this.show(
             "נדרש אישור נוסף",
             "יש לקרוא את הודעת Cello לפני אישור נוסף.",
@@ -245,6 +272,7 @@ class CelloParkingCard extends HTMLElement {
             ${verification ? `<p class="check ${status === "unverified" ? "warn" : ""}">${icon(status === "verified" ? "check-decagram-outline" : "information-outline")}${verification}${last.checked_at ? " · " + clock(last.checked_at) : ""}</p>` : ""}
           </section>
           <section>${this.renewal()}</section>
+          <section>${this.detectionPanel()}</section>
         </div>
         <div class="column">
           <section class="plans">${this.scheduleList()}</section>
@@ -411,6 +439,87 @@ class CelloParkingCard extends HTMLElement {
       out += btn("skip", "דילוג על ההארכה הקרובה", "skip-next-outline", "flat");
     return out;
   }
+  detectionPanel() {
+    const state = this.state(detectionSwitch),
+      on = state === "on";
+    const a = this.attrs("sensor.cello_detection_status");
+    const status = !ok(state)
+      ? "הזיהוי אינו זמין"
+      : !on
+        ? detectionText.off
+        : detectionText[this.sensor("detection_status")] || "ממתין לעדכון מהאייפון";
+    const toggle = btn(
+      "detectSwitch",
+      "<i></i>",
+      "",
+      "toggle",
+      `role="switch" aria-label="זיהוי חניה בהדמיה" aria-checked="${on}" ${!ok(state) || (!on && !ok(this.vehicle)) ? "disabled" : ""}`,
+    );
+    const top = heading("cellphone-marker", "זיהוי חניה", "הדמיה בלבד · " + status, toggle);
+    if (!on)
+      return (
+        top +
+        (!ok(this.vehicle) && state === "off" ? '<p class="note">בחרו רכב כדי להפעיל את ההדמיה.</p>' : "")
+      );
+    // Keep the disclosure open through HA refreshes and the dashboard's clock update.
+    const open = this.page?.querySelector?.(".detector")?.open;
+    const permission = a.permission == null ? "לא ידועה" : a.permission ? "ניתנה" : "נדרשת הרשאה";
+    return (
+      top +
+      `<details class="detector" ${open ? "open" : ""}>
+      <summary>פרטים ובדיקות${a.vehicle_suffix ? " · רכב ···" + esc(a.vehicle_suffix) : ""}</summary>
+      ${summaryRow("הרשאת מיקום", permission)}
+      ${summaryRow("עדכון מיקום", when(a.gps_at))}
+      ${summaryRow("דיוק", accuracy(a.accuracy_m))}
+      ${summaryRow("נתוני תנועה", a.activity_ok ? "זמינים" : "ממתין לעדכון")}
+      <p>תשובות ״כן״ ו״לא״ משמשות למשוב בלבד. החניה לא תשתנה.</p>
+      <div class="actions">${btn("detectLocation", "בדיקת מיקום", "crosshairs-gps", "soft")}${btn("detectTests", "בדיקת התראות", "bell-outline")}</div>
+    </details>`
+    );
+  }
+  async inspectDetection() {
+    if (this.state(detectionSwitch) !== "on") return;
+    const result = await this.read("check_location");
+    if (this.state(detectionSwitch) !== "on") return;
+    const { status, candidates = [], active_match, active_candidate, registered, hours } = result;
+    const matched = status === "matched" && candidates.length === 1;
+    let body = result.accuracy_m ? summaryRow("דיוק המיקום באייפון", accuracy(result.accuracy_m)) : "";
+    if (!matched) {
+      const explanation =
+        status === "ambiguous"
+          ? active_candidate === true
+            ? "אזור החניה הפעילה נמצא בין האפשרויות. יש לבדוק את השלט."
+            : "נמצאו כמה אזורים אפשריים. בדקו את השלט במקום."
+          : status === "unavailable"
+            ? result.reason || "המיקום אינו זמין. בדקו את ההרשאות ואת העדכון האחרון באייפון."
+            : "לא ניתן לקבוע את אזור החניה לפי המיקום. בדקו את השלט במקום.";
+      body += `<p class="notice">${esc(explanation)}</p>`;
+    }
+    if (registered?.city && registered.zone) {
+      body += `<h3>האזור הרשום ב־Cello</h3><p>${esc(registered.city)} · ${esc(registered.zone)}</p>`;
+      if (status === "unavailable")
+        body += '<p class="note">אומת מול שני מקורות ב־Cello. אין בכך אימות של המיקום ברחוב.</p>';
+    }
+    if (candidates.length)
+      body += matched ? "<h3>האזור לפי האייפון</h3>" : "<h3>אזורים אפשריים לפי האייפון</h3>";
+    for (const c of candidates)
+      body += `<article><strong>${esc(c.city)}</strong><p>${esc(c.zone)}</p></article>`;
+    if (matched) {
+      if (typeof active_match === "boolean")
+        body += summaryRow("האזור בחניה הפעילה", active_match ? "תואם" : "שונה");
+      if (hours?.status === "open") {
+        body +=
+          summaryRow("תעריף אורח לשעה", amount(hours.price)) + summaryRow("תשלום עד", clock(hours.closes_at));
+      } else if (hours?.next_at && hours.status !== "unknown")
+        body += summaryRow("תחילת התשלום הבאה", when(hours.next_at));
+      else body += '<p class="note">שעות התשלום אינן ודאיות.</p>';
+    }
+    this.show(
+      "בדיקת מיקום",
+      body + '<p class="explain">הבדיקה לא משנה את החניה או את האזור שנבחר.</p>',
+      btn("close", "סגירה", "", "primary"),
+    );
+  }
   scheduleList() {
     let body = heading(
       "calendar-clock-outline",
@@ -457,7 +566,7 @@ class CelloParkingCard extends HTMLElement {
       ${actions ? `<footer>${actions}</footer>` : ""}`;
     // A rapid second press must never land on a newly inserted confirmation button.
     for (const button of this.sheet.querySelectorAll(
-      'footer [data-do^="pay"],footer [data-do="save"],footer [data-do="remove"],footer [data-do="enable"]',
+      'footer [data-do^="pay"],footer [data-do="save"],footer [data-do="remove"],footer [data-do="enable"],footer [data-do^="detect"]',
     )) {
       button.disabled = true;
       setTimeout(() => {
@@ -847,6 +956,57 @@ class CelloParkingCard extends HTMLElement {
       case "close":
         this.dialog.close();
         return;
+      case "detectSwitch": {
+        const state = this.state(detectionSwitch);
+        if (state === "on")
+          return this.confirm(
+            "כיבוי זיהוי החניה",
+            "ההדמיה וההתראות שלה ייפסקו. החניה והתזמונים יישארו ללא שינוי.",
+            "detectOff",
+            "כיבוי ההדמיה",
+          );
+        if (state !== "off" || !ok(this.vehicle)) throw Error("בחרו רכב ובדקו את זמינות הזיהוי.");
+        this.detectionCar = this.vehicle;
+        return this.confirm(
+          "הדמיית זיהוי חניה",
+          summaryRow("רכב", esc(this.detectionCar)) +
+            `<p>הזיהוי משתמש במיקום ובנתוני התנועה של האייפון. מדי פעם המיקום יישלח ל־Cello לבדיקת אזור החניה.</p>
+          <p class="note">הרכיב אינו שומר מסלול. זמני עדכון, מצב הזיהוי והמשוב עשויים להישמר בהיסטוריה של Home Assistant.</p>
+          <p class="explain">תשובות ״כן״ ו״לא״ הן משוב בלבד. ההדמיה לא תפעיל, תאריך או תסיים חניה.</p>`,
+          "detectOn",
+          "אישור ההדמיה",
+        );
+      }
+      case "detectOn":
+      case "detectOff": {
+        const enable = key === "detectOn";
+        if (
+          this.state(detectionSwitch) !== (enable ? "off" : "on") ||
+          (enable && (!ok(this.detectionCar) || this.vehicle !== this.detectionCar))
+        )
+          throw Error("הבחירה השתנתה. יש לבדוק שוב את פרטי הזיהוי.");
+        await this.service(enable ? "turn_on" : "turn_off", { entity_id: detectionSwitch }, "switch");
+        this.dialog.close();
+        this.notice(enable ? "הדמיית זיהוי החניה הופעלה" : "ההדמיה כובתה");
+        return;
+      }
+      case "detectLocation":
+      case "detectTests":
+      case "detectArrival":
+      case "detectDeparture":
+        if (this.state(detectionSwitch) !== "on") throw Error("יש להפעיל קודם את ההדמיה.");
+        if (key === "detectLocation") return this.inspectDetection();
+        if (key === "detectTests")
+          return this.show(
+            "התראת בדיקה לאייפון",
+            "בחרו איזו התראה לשלוח. תשובות ״כן״ ו״לא״ הן משוב בלבד. הבדיקה לא תפעיל או תסיים חניה.",
+            btn("detectArrival", "בדיקת הגעה", "car-outline", "soft") +
+              btn("detectDeparture", "בדיקת יציאה", "car-arrow-right", "soft"),
+          );
+        await this.read("test_detection", { kind: key === "detectArrival" ? "arrival" : "departure" });
+        this.dialog.close();
+        this.notice("נשלחה בקשה להתראת בדיקה בלבד. החניה לא השתנתה.");
+        return;
       case "refresh":
         await this.press("refresh");
         this.epoch++;
@@ -1150,6 +1310,7 @@ input,select{width:100%;font-size:16px;font-weight:400;max-width:100%;text-overf
 .segmented{background:var(--bg);border-radius:14px;padding:4px;gap:4px;margin-bottom:16px}.segmented button{flex:1;border:none;background:transparent;font-size:14px}.segmented button.chosen{background:var(--surface);color:var(--accent);box-shadow:0 1px 4px #18364a16}
 .week{grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;margin-bottom:14px}.week button{padding:0}
 details{padding-top:4px;border-top:1px solid var(--line)}summary{padding:12px 0;color:var(--accent);font-weight:600}
+.detector{margin-top:14px}.detector summary{padding-bottom:6px;font-size:14px}.detector[open] summary{padding-bottom:14px}.detector .actions{flex-wrap:wrap;margin-top:14px}.detector .actions button{flex-basis:125px;padding-inline:6px}
 .notice,.explain{padding:13px 15px;margin:14px 0 0;border-radius:12px;font-size:14px;white-space:pre-wrap}.notice{background:var(--warning-bg);color:var(--warning)}.explain{background:var(--soft);color:var(--ink)}.warn{color:var(--red)}
 @container (max-width:920px){.grid,.column{gap:16px}section{padding:18px}.head{gap:9px}h2{font-size:18px}.head .soft{padding:8px;font-size:13px}}
 @container (max-width:760px){

@@ -94,3 +94,67 @@ test("closing during approval or unknown hours cannot start parking", async () =
   await card.checkLocation();
   assert.doesNotMatch(card.html, /אין צורך|data-do="(nextOpening|payStart)"/);
 });
+
+test("location check separates a verified permit from missing street location", async () => {
+  const card = dashboard();
+  card.ha.states["switch.cello_parking_detection"] = { state: "on" };
+  for (const registered of [null, { city: "עיר", zone: "מרכז <בדיקה>" }]) {
+    card.read = async (service) => {
+      assert.equal(service, "check_location");
+      return { status: "unavailable", reason: "אין מיקום <עדכני>", registered };
+    };
+    await card.action("detectLocation");
+    assert.match(card.html, /אין מיקום &lt;עדכני&gt;/);
+    if (registered) {
+      assert.match(card.html, /האזור הרשום ב־Cello.*עיר · מרכז &lt;בדיקה&gt;/s);
+      assert.match(card.html, /אומת מול שני מקורות ב־Cello. אין בכך אימות של המיקום ברחוב/);
+    } else assert.doesNotMatch(card.html, /האזור הרשום|אומת מול/);
+    assert.deepEqual(card.html.match(/data-do="[^"]+"/g), ['data-do="close"']);
+  }
+});
+
+test("simulation never selects a candidate or changes parking and labels both demo prompts", async () => {
+  const card = dashboard();
+  card.ha.states["switch.cello_parking_detection"] = { state: "on" };
+  card.read = async (service) => {
+    assert.equal(service, "check_location");
+    return {
+      status: "ambiguous",
+      active_candidate: true,
+      candidates: [
+        { city: "עיר", zone: "מרכז" },
+        { city: "עיר", zone: "צפון" },
+      ],
+    };
+  };
+  await card.action("detectLocation");
+  assert.match(card.html, /אזור החניה הפעילה נמצא בין האפשרויות.*מרכז.*צפון/s);
+  assert.deepEqual(card.html.match(/data-do="[^"]+"/g), ['data-do="close"']);
+  card.dialog.close = () => {};
+  card.notice = (message) => assert.match(message, /החניה לא השתנתה/);
+  for (const [key, kind, label] of [
+    ["detectArrival", "arrival", "הגעה"],
+    ["detectDeparture", "departure", "יציאה"],
+  ]) {
+    card.read = async (service, data) => {
+      assert.equal(service, "test_detection");
+      assert.equal(data.kind, kind);
+      return { sent: true };
+    };
+    await card.action(key);
+    card.ha.states["sensor.cello_detection_status"] = { state: "demo_" + kind };
+    assert.match(card.detectionPanel(), new RegExp("ממתין לתשובה להתראת בדיקה על " + label));
+  }
+});
+
+test("detector consent expires on selection change and disabled checks do not read location", async () => {
+  const card = dashboard();
+  card.ha.states["switch.cello_parking_detection"] = { state: "off" };
+  card.read = () => assert.fail("Unexpected location or notification request");
+  await card.action("detectSwitch");
+  assert.match(card.html, /demo001.*יישלח ל־Cello.*משוב בלבד/s);
+  card.ha.states["select.cello_vehicle"].state = "demo002";
+  await assert.rejects(card.action("detectOn"), /הבחירה השתנתה/);
+  await assert.rejects(card.action("detectLocation"), /ההדמיה/);
+  await assert.rejects(card.action("detectDeparture"), /ההדמיה/);
+});

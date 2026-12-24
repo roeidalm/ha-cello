@@ -232,3 +232,22 @@ cancel_plan:
       required: true
       selector:
         boolean: {}
+check_location:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+test_detection:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    kind:
+      required: true
+      selector:
+        select:
+          options:
+            - arrival
+            - departure

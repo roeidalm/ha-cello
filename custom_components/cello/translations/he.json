@@ -107,6 +107,9 @@
       },
       "auto_status": {
         "name": "מצב ההארכה האוטומטית"
+      },
+      "detection_status": {
+        "name": "מצב זיהוי חניה"
       }
     },
     "binary_sensor": {
@@ -168,6 +171,9 @@
     "switch": {
       "auto_extend": {
         "name": "הארכה אוטומטית"
+      },
+      "parking_detection": {
+        "name": "זיהוי חניה בהדמיה"
       }
     }
   },
@@ -423,6 +429,29 @@
         },
         "confirm": {
           "name": "אישור פעולה"
+        }
+      }
+    },
+    "check_location": {
+      "name": "בדיקת אזור לפי האייפון",
+      "description": "בדיקה מול Cello באמצעות מיקום עדכני מהאייפון. אינה משנה חניה.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון",
+          "description": "נדרש אם פעילים כמה חשבונות."
+        }
+      }
+    },
+    "test_detection": {
+      "name": "בדיקת התראות זיהוי חניה",
+      "description": "משוב בלבד. גם אישור לא יפעיל או יסיים חניה.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון",
+          "description": "נדרש אם פעילים כמה חשבונות."
+        },
+        "kind": {
+          "name": "סוג זיהוי"
         }
       }
     }

@@ -105,6 +105,13 @@ async def test_setup_and_services(tmp_path):
         assert int(state("sensor.cello_current_duration")) == 3600
         assert int(state("sensor.cello_today_duration")) == 5400
         assert state("switch.cello_auto_extend") == "off"
+        assert state("switch.cello_parking_detection") == "off"
+        assert state("sensor.cello_detection_status") == "off"
+        with pytest.raises(ServiceValidationError):
+            await action("check_location")
+        with pytest.raises(ServiceValidationError):
+            await action("test_detection", kind="arrival")
+        client.geo_locations.assert_not_awaited()
         assert state("sensor.cello_auto_status") == "off"
         assert state("button.cello_schedule_tomorrow") == "unavailable"
         assert state("sensor.cello_active_vehicle") == VEHICLE
@@ -186,6 +193,7 @@ async def test_setup_and_services(tmp_path):
         client.active.return_value = []
         assert (await action("get_parking"))["sessions"] == []
         assert state("binary_sensor.cello_parking_active") == "off"
+        await _check_simulation(hass, entry, client, owner, action)
         await _check_planner(hass, entry, client, owner, action)
         client.change.assert_not_awaited()
         client.active.return_value = [PARKED]
@@ -287,6 +295,85 @@ async def test_setup_and_services(tmp_path):
             await action("get_parking")
     finally:
         await hass.async_stop(force=True)
+
+
+async def _check_simulation(hass, entry, client, owner, action):
+    """Exercise a real switch, sensors, owner-bound feedback and HA event callbacks."""
+    switch = "switch.cello_parking_detection"
+    status = "sensor.cello_detection_status"
+    service = "mobile_app_simulated"
+    messages = []
+
+    async def receive(call):
+        messages.append(call.data)
+
+    async def toggle(operation):
+        await hass.services.async_call(
+            "switch", operation, {"entity_id": switch}, blocking=True, context=Context(user_id=owner.user_id)
+        )
+
+    hass.services.async_register("notify", service, receive)
+    phone = Mock(entry_id="synthetic-iphone", data={"device_id": "demo"})
+    ids = {
+        "gps": "device_tracker.sim_demo",
+        "activity": "sensor.sim_activity",
+        "location_permission": "sensor.sim_location_permission",
+    }
+    hass.states.async_set(ids["location_permission"], "Denied")
+    with (
+        patch("custom_components.cello.simulation._phone", return_value=(phone, service)),
+        patch("custom_components.cello.simulation._sources", return_value=ids),
+    ):
+        sim = entry.runtime_data.simulation
+        await toggle("turn_on")
+        assert hass.states.get(switch).state == "on"
+        await sim.tick()
+        assert hass.states.get(status).state == "permission"
+        no_gps = await action("check_location", context=owner)
+        assert no_gps["status"] == "unavailable" and no_gps["registered"] is None
+        client.geo_locations.assert_not_awaited()
+        hass.states.async_set(ids["location_permission"], "Always")
+        hass.states.async_set(
+            ids["gps"],
+            "not_home",
+            {
+                "latitude": 10.12345,
+                "longitude": 20.67891,
+                "gps_accuracy": 9,
+                "source_type": "gps",
+                "speed": 0,
+            },
+        )
+        hass.states.async_set(ids["activity"], "Walking", {"confidence": "High"})
+        client.geo_locations.return_value = {
+            "Status": 200,
+            "Cities": [{"ID": 4, "Zones": [{"ID": 2}, {"ID": 6}]}],
+        }
+        await sim.tick()
+        state = hass.states.get(status)
+        assert state.state == "monitoring"
+        assert state.attributes["accuracy_m"] == 9 and "latitude" not in state.attributes
+        details = await action("check_location", context=owner)
+        assert details["status"] == "ambiguous" and len(details["candidates"]) == 2
+        assert "latitude" not in str(details)
+        for kind in ("arrival", "departure"):
+            outcome = await action("test_detection", context=owner, kind=kind)
+            assert outcome == {"sent": True} and hass.states.get(status).state == "demo_" + kind
+            yes = messages[-1]["data"]["actions"][0]["action"]
+            hass.bus.async_fire(
+                "mobile_app_notification_action", {"action": yes}, context=Context(user_id=owner.user_id)
+            )
+            await hass.async_block_till_done()
+            assert hass.states.get(status).state == "accepted_" + kind
+        assert len(messages) == 2 and "10.12345" not in str(messages)
+        assert hass.states.get("binary_sensor.cello_stop_pending").state == "off"
+        assert hass.states.get("switch.cello_auto_extend").state == "off"
+        await toggle("turn_off")
+        assert hass.states.get(status).state == "off"
+        assert not sim._subscriptions
+        assert (await action("list_plans", context=owner))["plans"] == []
+        client.change.assert_not_awaited()
+    hass.services.async_remove("notify", service)
 
 
 async def _check_planner(hass, entry, client, owner, action):

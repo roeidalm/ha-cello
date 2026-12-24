@@ -27,6 +27,7 @@ SENSORS = {
     "today_duration": (SensorDeviceClass.DURATION, UnitOfTime.SECONDS, "mdi:clock-outline"),
     "settled_today": (SensorDeviceClass.MONETARY, "ILS", "mdi:receipt-text-outline"),
     "auto_status": (None, None, "mdi:autorenew"),
+    "detection_status": (None, None, "mdi:cellphone-marker"),
     "tariff": (None, None, "mdi:cash-clock"),
     "active_sessions": (None, None, "mdi:parking"),
 }
@@ -46,7 +47,7 @@ class CelloSensor(CelloEntity, SensorEntity):
     @property
     def available(self) -> bool:
         c = self.coordinator
-        if self.key in ("last_verification", "auto_status"):
+        if self.key in ("last_verification", "auto_status", "detection_status"):
             return True
         return super().available and not (
             self.key == "tariff" and c.zone_id is not None and c.schedules is None
@@ -57,6 +58,8 @@ class CelloSensor(CelloEntity, SensorEntity):
         c = self.coordinator
         if self.key == "last_verification":
             return c.last_result.get("status")
+        if self.key == "detection_status":
+            return c.simulation.status
         if self.key == "auto_status":
             return c.auto.status
         if self.key in TOTALS:
@@ -99,6 +102,8 @@ class CelloSensor(CelloEntity, SensorEntity):
         c = self.coordinator
         if self.key == "last_verification":
             return dict(c.last_result)
+        if self.key == "detection_status":
+            return dict(c.simulation.attributes)
         if self.key == "auto_status":
             return c.auto.attributes
         if self.key == "settled_today":

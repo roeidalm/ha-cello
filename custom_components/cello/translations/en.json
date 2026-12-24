@@ -107,6 +107,9 @@
       },
       "auto_status": {
         "name": "Auto status"
+      },
+      "detection_status": {
+        "name": "Detection status"
       }
     },
     "binary_sensor": {
@@ -168,6 +171,9 @@
     "switch": {
       "auto_extend": {
         "name": "Auto extend"
+      },
+      "parking_detection": {
+        "name": "Parking detection"
       }
     }
   },
@@ -423,6 +429,29 @@
         },
         "confirm": {
           "name": "Confirm this action"
+        }
+      }
+    },
+    "check_location": {
+      "name": "Check iPhone parking zone",
+      "description": "Look up a recent iPhone location in Cello without changing parking.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        }
+      }
+    },
+    "test_detection": {
+      "name": "Test parking detection notifications",
+      "description": "Sends a test prompt. Even a yes reply cannot start or stop parking.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "kind": {
+          "name": "Detection type"
         }
       }
     }

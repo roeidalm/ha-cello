@@ -32,6 +32,10 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 ACCOUNT = {vol.Optional("config_entry_id"): str}
 LOCATION = {vol.Optional("city_id"): cv.positive_int, vol.Optional("zone_id"): cv.positive_int}
 MUTATION = {**ACCOUNT, vol.Optional("vehicle"): str, vol.Required("confirm"): vol.All(bool, vol.IsTrue())}
+SIMULATION = {
+    "check_location": ACCOUNT,
+    "test_detection": {**ACCOUNT, vol.Required("kind"): vol.In(["arrival", "departure"])},
+}
 SESSION = {vol.Optional("session_id"): cv.positive_int}
 ACCEPT = {vol.Optional("accept_confirmation"): bool}
 
@@ -47,7 +51,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         url = "/cello-static/cello-card.js"
         path = Path(__file__).with_name("cello-card.js")
         await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), False)])
-        add_extra_js_url(hass, f"{url}?v=0.4.0")
+        add_extra_js_url(hass, f"{url}?v=0.5.0")
 
     def coordinator(call: ServiceCall) -> CelloCoordinator:
         entries = [
@@ -73,6 +77,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 raise ServiceValidationError("Unknown public tariff city")
             return {"zones": catalog[data["city"]]}
         runtime = coordinator(call)
+        if call.service in SIMULATION:
+            return await runtime.simulation.action(call)
         if call.service in SCHEMAS:
             return await handle_plan(runtime, call)
         if call.service == "get_locations":
@@ -112,6 +118,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         return await runtime.change(call.service, dict(data), user_id=user_id)
 
     for name, schema in {
+        **SIMULATION,
         **{name: {**ACCOUNT, **schema} for name, schema in SCHEMAS.items()},
         "start_parking": {
             **MUTATION,
@@ -134,7 +141,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             handle,
             schema=vol.Schema(schema),
             supports_response=SupportsResponse.ONLY
-            if name in SCHEMAS or name.startswith(("get_", "public_"))
+            if name in SCHEMAS or name in SIMULATION or name.startswith(("get_", "public_"))
             else SupportsResponse.OPTIONAL,
         )
     return True
@@ -146,10 +153,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
     entry.async_on_unload(runtime.dismiss)
     await runtime.auto.load()
     await runtime.planner.load()
+    await runtime.simulation.load()
     await runtime.async_config_entry_first_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     runtime.auto.setup()
     runtime.planner.setup()
+    runtime.simulation.setup()
     runtime.async_update_listeners()
     entry.async_on_unload(entry.add_update_listener(options_changed))
     return True
@@ -169,4 +178,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
 async def async_remove_entry(hass: HomeAssistant, entry: CelloEntry) -> None:
     """Remove the vehicle preference and any one-time permissions with the account."""
     await Store(hass, 1, f"cello.renewal.{entry.entry_id}", private=True).async_remove()
+    await Store(hass, 1, f"cello.detection.{entry.entry_id}", private=True).async_remove()
     await Store(hass, 1, f"cello.planner.{entry.entry_id}", private=True).async_remove()

@@ -245,6 +245,22 @@ class CelloClient:
             raise CelloError("No locations received")
         return result
 
+    async def geo_locations(self, latitude: float, longitude: float) -> dict:
+        """Fetch fresh location candidates for the resolver without retaining the point."""
+        if (
+            type(latitude) not in (int, float)
+            or type(longitude) not in (int, float)
+            or not -90 <= latitude <= 90
+            or not -180 <= longitude <= 180
+            or (round(latitude, 6), round(longitude, 6)) == (0, 0)
+        ):
+            raise CelloError("Invalid geographic coordinates")
+        return await self._request(
+            "Location/GetLocationsByGeoLocation",
+            params={"lat": f"{latitude:.6f}", "lng": f"{longitude:.6f}"},
+            fresh=True,
+        )
+
     async def active(self) -> list[Parking]:
         """Read current street parking from the dedicated sessions endpoint."""
         doc = await self._request("ParkingSession/GetActiveParkingSessions", fresh=True)

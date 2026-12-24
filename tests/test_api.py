@@ -22,6 +22,7 @@ ACTIVE = PARKING + "GetActiveParkingSessions"
 APP_STATUS = BASE_URL + "App/GetStatus"
 PARKING_READS = [("active", ACTIVE, "ActiveParks"), ("app_active", APP_STATUS, "ActiveParkingSessions")]
 TARIFFS = BASE_URL + "Info/GetTariffs?cityId=4&zoneId=9"
+GEO = BASE_URL + "Location/GetLocationsByGeoLocation"
 ROW = {
     "ID": 45678,
     "CustomerID": 142,
@@ -247,6 +248,54 @@ async def test_location_selection_and_tariff_scope(http, client):
     http.get(TARIFFS, payload={"Status": 200, "List": [{**tariff, "ZoneID": 10}]})
     with pytest.raises(CelloError):
         await client.tariffs(4, 9)
+
+
+async def test_geo_candidates_use_one_fresh_authenticated_get_and_preserve_all_hits(http, client):
+    doc = {"Status": 200, "Cities": [{"ID": 4, "Zones": [{"ID": 9}, {"ID": 0}, {"ID": 9}]}]}
+    http.get(GEO + "?lat=-0.123457&lng=0.250000", payload=doc)
+    assert await client.geo_locations(-0.1234568, 0.25) == doc
+    ((method, _, kwargs),) = requests(http)
+    assert method == "GET" and kwargs["json"] is None
+    assert kwargs["params"] == {"lat": "-0.123457", "lng": "0.250000"}
+    assert kwargs["headers"]["Cache-Control"] == "no-cache"
+    assert kwargs["headers"]["Authorization"] == "Basic " + ACCOUNT["token"]
+    assert kwargs["allow_redirects"] is False
+
+
+@pytest.mark.parametrize(
+    ("lat", "lng"),
+    [
+        (0, 0),
+        (-0.0000001, 0.0000002),
+        (True, 1),
+        (1, False),
+        (None, 1),
+        (1, "0.25"),
+        (90.000001, 1),
+        (-91, 1),
+        (1, 181),
+        (1, -180.000001),
+        (float("nan"), 1),
+        (1, float("nan")),
+        (float("inf"), 1),
+        (1, -float("inf")),
+    ],
+)
+async def test_invalid_geo_queries_never_leave_the_client(http, client, lat, lng, caplog):
+    with pytest.raises(CelloError) as exc:
+        await client.geo_locations(lat, lng)
+    assert str(exc.value) == "Invalid geographic coordinates"
+    assert not http.requests
+    assert not caplog.records
+
+
+async def test_geo_read_errors_hide_query_and_credentials(http, client, caplog):
+    url = GEO + "?lat=0.000000&lng=-0.875000"
+    http.get(url, exception=aiohttp.ClientConnectionError(url))
+    with pytest.raises(CelloError) as exc:
+        await client.geo_locations(0, -0.875)
+    assert not any(s in repr(exc.value) + caplog.text for s in ("0.000000", "-0.875", GEO, *SECRETS))
+    assert len(requests(http)) == 1
 
 
 @pytest.mark.parametrize(
