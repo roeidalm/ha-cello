@@ -1,0 +1,973 @@
+// Scoped to the separate parking dashboard. No document-wide styles or listeners.
+const zone = "Asia/Jerusalem";
+const days = ["א׳", "ב׳", "ג׳", "ד׳", "ה׳", "ו׳", "ש׳"];
+const esc = (value) =>
+  String(value ?? "").replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+  );
+const icon = (name) => `<ha-icon aria-hidden="true" icon="mdi:${name}"></ha-icon>`;
+const ok = (x) => x != null && !["unknown", "unavailable", ""].includes(x);
+const fmt = (date, options, lang = "he-IL") =>
+  new Intl.DateTimeFormat(lang, { timeZone: zone, ...options }).format(new Date(date));
+const dateAt = (d) => fmt(d, { year: "numeric", month: "2-digit", day: "2-digit" }, "sv-SE");
+const clock = (d) =>
+  d && Number.isFinite(+new Date(d))
+    ? fmt(d, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }, "en-GB")
+    : "—";
+const when = (d) =>
+  d && Number.isFinite(+new Date(d))
+    ? fmt(d, { weekday: "short", day: "numeric", month: "numeric" }) + " · " + clock(d)
+    : "—";
+const tomorrow = () => dateAt(Date.parse(dateAt(Date.now()) + "T12:00:00Z") + 86400000);
+const amount = (n) => (ok(n) && Number.isFinite(+n) ? `<bdi>${(+n).toFixed(2)} ₪</bdi>` : "—");
+const duration = (seconds) =>
+  !ok(seconds)
+    ? "—"
+    : `<bdi>${Math.floor(seconds / 3600)}:${String(Math.floor((seconds % 3600) / 60)).padStart(2, "0")} שע׳</bdi>`;
+const options = (items, value) =>
+  items
+    .map(
+      ([k, name]) =>
+        `<option value="${esc(k)}" ${String(k) === String(value) ? "selected" : ""}>${esc(name)}</option>`,
+    )
+    .join("");
+const place = (name) => (name || "").split(/\s+[–—]\s+/)[0];
+const dayNames = (list) =>
+  list.length === 7 ? "כל יום" : list.length ? "בכל יום " + list.map((i) => days[i]).join(", ") : "חד־פעמי";
+const btn = (action, label, symbol = "", cls = "", extra = "") =>
+  `<button type="button" class="${cls}" data-do="${action}" ${extra}>${symbol ? icon(symbol) : ""}${label}</button>`;
+const heading = (sym, title, subtitle = "", end = "") =>
+  `<div class="head"><span class="tile">${icon(sym)}</span><div class="grow"><h2>${title}</h2>${subtitle ? `<p>${subtitle}</p>` : ""}</div>${end}</div>`;
+const quick = (action, sym, title, detail) =>
+  btn(
+    action,
+    `<span class="grow"><strong>${title}</strong><small>${detail}</small></span>${icon("chevron-left")}`,
+    sym,
+  );
+const field = (name, title, items, value) =>
+  `<label>${title}<select name="${name}">${options(items, value)}</select></label>`;
+const summaryRow = (label, value) => `<div class="pair"><span>${label}</span><b>${value}</b></div>`;
+const locationId = (value) => value?.match(/\[(\d+)\]$/)?.[1] ?? "";
+function nextRate(p) {
+  const weekday = new Date(dateAt(p.next_at) + "T12:00:00Z").getUTCDay();
+  return p.rates.find((r) => r.weekday === weekday)?.price ?? p.price;
+}
+const isoTime = (val) => (val?.includes("T") ? clock(val) : val?.slice(0, 5) || "—");
+
+class CelloParkingCard extends HTMLElement {
+  constructor() {
+    super();
+    this.root = this.attachShadow({ mode: "open" });
+    this.root.innerHTML = `<style>${styles}</style><main dir="rtl"><div class="page"></div>
+      <div class="toast" role="status" hidden></div>
+      <dialog aria-labelledby="sheet-title"><div class="sheet"></div></dialog></main>`;
+    this.page = this.root.querySelector(".page");
+    this.dialog = this.root.querySelector("dialog");
+    this.sheet = this.root.querySelector(".sheet");
+    this.toast = this.root.querySelector(".toast");
+    this.plans = [];
+    this.root.addEventListener("click", (event) => {
+      const b = event.target.closest("[data-do]");
+      if (b && !b.disabled) this.run(() => this.action(b.dataset.do, b.dataset.id));
+    });
+    this.root.addEventListener("change", (event) => this.run(() => this.change(event.target)));
+    this.dialog.addEventListener("cancel", (e) => {
+      if (this.busy) e.preventDefault();
+    });
+    this.dialog.addEventListener("close", () => {
+      this.draft = null;
+      this.review = null;
+      this.startData = null;
+      this.extension = null;
+      this.sheet.replaceChildren();
+      this.paint();
+    });
+  }
+  setConfig(config) {
+    this.config = config;
+  }
+  getCardSize() {
+    return 11;
+  }
+  connectedCallback() {
+    this.timer = setInterval(() => {
+      this.paint();
+      this.loadPlans();
+    }, 60000);
+    if (this.ha) this.loadPlans();
+  }
+  disconnectedCallback() {
+    clearInterval(this.timer);
+    clearTimeout(this.toastTimer);
+  }
+  set hass(hass) {
+    const first = !this.ha;
+    this.ha = hass;
+    this.root.querySelector("main").dataset.dark = String(!!hass.themes?.darkMode);
+    const ids = Object.keys(hass.states).filter((id) => /^\w+\.cello_/.test(id));
+    const change = ids.map((id) => hass.states[id].last_updated).join("|");
+    if (first || change !== this.hash) {
+      this.hash = change;
+      this.paint();
+    }
+    if (first) this.loadPlans();
+  }
+  state(id) {
+    return this.ha.states[id]?.state;
+  }
+  attrs(id) {
+    return this.ha.states[id]?.attributes || {};
+  }
+  sensor(key) {
+    return this.state("sensor.cello_" + key);
+  }
+  available(key) {
+    return !!this.ha.states["button.cello_" + key] && this.state("button.cello_" + key) !== "unavailable";
+  }
+  get vehicle() {
+    return this.state("select.cello_vehicle");
+  }
+  get vehicles() {
+    return this.attrs("select.cello_vehicle").options || [];
+  }
+  get active() {
+    return this.state("binary_sensor.cello_parking_active") === "on";
+  }
+  get session() {
+    return this.attrs("binary_sensor.cello_parking_active").session_id;
+  }
+  get autoOn() {
+    return this.state("switch.cello_auto_extend") === "on";
+  }
+  get auto() {
+    return this.attrs("sensor.cello_auto_status");
+  }
+  async service(service, data = {}, domain = "cello", response = false) {
+    const msg = { type: "call_service", domain, service, service_data: data };
+    if (response) msg.return_response = true;
+    const result = await this.ha.callWS(msg);
+    return result?.response;
+  }
+  read(service, data = {}) {
+    return this.service(service, data, "cello", true);
+  }
+  press(key) {
+    return this.service("press", { entity_id: "button.cello_" + key }, "button");
+  }
+  async loadPlans() {
+    if (!this.ha || this.loading || this.busy) return;
+    this.loading = true;
+    const epoch = this.epoch;
+    try {
+      const { plans } = await this.read("list_plans");
+      if (this.epoch === epoch) {
+        this.plans = plans;
+        this.listError = false;
+      }
+    } catch {
+      this.listError = true;
+    } finally {
+      this.loading = false;
+      this.paint();
+    }
+  }
+  notice(message) {
+    this.toast.textContent = message;
+    this.toast.hidden = false;
+    clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => (this.toast.hidden = true), 5500);
+  }
+  async run(fn) {
+    if (this.busy) return;
+    this.busy = true;
+    this.root.querySelector("main").setAttribute("aria-busy", "true");
+    try {
+      await fn();
+    } catch (err) {
+      const message = err.message || String(err);
+      if (this.dialog.open) {
+        if (this.available("review_offer") && !this.sheet.querySelector("[name=reference]")) {
+          this.show(
+            "נדרש אישור נוסף",
+            "יש לקרוא את הודעת Cello לפני אישור נוסף.",
+            btn("offer", "קריאת ההודעה", "message-text-outline", "primary"),
+          );
+        }
+        const error = this.sheet.querySelector(".error");
+        error.textContent = message;
+        error.hidden = false;
+        error.scrollIntoView({ block: "nearest" });
+      } else this.notice(message);
+    } finally {
+      this.busy = false;
+      this.root.querySelector("main").removeAttribute("aria-busy");
+      this.paint();
+    }
+  }
+  paint() {
+    if (!this.ha) return;
+    const now = new Date();
+    const vehicle = this.vehicle;
+    const status = this.sensor("last_verification");
+    const last = this.attrs("sensor.cello_last_verification");
+    const verification = {
+      verified: "אומת מול Cello",
+      checking: "בודק מול Cello",
+      unverified: "הפעולה לא אומתה. יש לבדוק ב־Cello",
+      confirmation_required: "נדרש אישור נוסף",
+    }[status];
+    const date = fmt(now, { weekday: "long", day: "numeric", month: "long" });
+    const focus = this.root.activeElement;
+    if (focus?.tagName === "SELECT" && !this.dialog.open && !this.busy && focus.matches(":focus-visible"))
+      return;
+    this.page.innerHTML = `<header><div><p class="date">${date}</p><h1>החניה שלי</h1></div>
+      <div class="tools"><label class="vehicle">${icon("car-outline")}<select aria-label="רכב לביצוע פעולות" name="selected">
+      ${options([...(ok(vehicle) ? [] : [["", "בחירת רכב"]]), ...this.vehicles.map((v) => [v, v])], vehicle)}</select></label>
+      ${btn("refresh", "", "refresh", "square", 'aria-label="רענון" title="רענון"')}</div></header>
+      <nav aria-label="פעולות מהירות">${quick("schedule", "calendar-plus", "תזמון חניה", "חד־פעמי או לפי ימי השבוע")}
+      ${quick("hour", "clock-plus-outline", "בעוד שעה", clock(+now + 3600000))}
+      ${quick("tomorrow", "weather-sunset-up", "מחר בפתיחה", "בתחילת שעות התשלום")}</nav>
+      <div class="grid">
+        <div class="column">
+          <section class="live">${this.live()}
+            ${verification ? `<p class="check ${status === "unverified" ? "warn" : ""}">${icon(status === "verified" ? "check-decagram-outline" : "information-outline")}${verification}${last.checked_at ? " · " + clock(last.checked_at) : ""}</p>` : ""}
+          </section>
+          <section>${this.renewal()}</section>
+        </div>
+        <div class="column">
+          <section>${this.scheduleList()}</section>
+          <section>${this.costs()}</section>
+          ${btn("rates", "ערים, אזורים ותעריפים" + icon("chevron-left"), "map-marker-radius-outline", "rates")}
+        </div>
+      </div>`;
+    if (focus && !this.dialog.open && focus.dataset.do)
+      this.page.querySelector('[data-do="' + focus.dataset.do + '"]')?.focus({ preventScroll: true });
+  }
+  live() {
+    const s = (k) => this.sensor(k);
+    const end = s("parking_ends"),
+      start = s("parking_starts");
+    const active = this.active && ok(start) && ok(end);
+    const ready =
+      ok(this.state("binary_sensor.cello_parking_active")) && ok(this.vehicle) && (!this.active || active);
+    const placeName = place(s("active_location"));
+    const tariff = this.attrs("sensor.cello_tariff").active_rate;
+    const canExtend =
+      active &&
+      !(
+        this.auto.closes_at &&
+        Date.parse(end) >= Date.parse(this.auto.closes_at) - 59000 &&
+        this.auto.vehicle_suffix === this.vehicle?.slice(-3)
+      );
+    const offer = this.available("review_offer");
+    const pending = this.state("binary_sensor.cello_stop_pending") === "on";
+    const progress = active
+      ? Math.max(
+          0,
+          Math.min(100, (100 * (Date.now() - Date.parse(start))) / (Date.parse(end) - Date.parse(start))),
+        )
+      : 0;
+    let main = heading(
+      "parking",
+      active ? "חניה פעילה" : ready ? "אין חניה פעילה" : "מצב החניה אינו זמין",
+      active
+        ? esc(placeName)
+        : ready
+          ? "אפשר להתחיל עכשיו או לבחור מועד עתידי."
+          : "בחרו רכב ובדקו את החיבור ל־Cello.",
+      active ? `<span class="badge">${icon("clock-outline")} עד ${clock(end)}</span>` : "",
+    );
+    if (active) {
+      const remaining = Math.max(0, Math.ceil((Date.parse(end) - Date.now()) / 60000));
+      main += `<div class="metrics">
+        <div><small>זמן שנותר</small><strong dir="ltr">${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}</strong></div>
+        <div><small>עלות עד עכשיו</small><strong>${amount(s("current_cost"))}</strong></div>
+      </div><div class="track" role="progressbar" aria-label="זמן חניה שחלף" aria-valuenow="${Math.round(progress)}"><i style="width:${progress}%"></i></div>
+      <div class="timeline"><span>${clock(start)}</span><span>${duration(s("current_duration"))} חלפו</span><span>${clock(end)}</span></div>
+      <div class="note">${tariff ? `<span>${amount(tariff.HourPrice)} לשעה</span>` : ""}<span>צפי עד הסיום ${amount(s("parking_amount"))}</span></div>`;
+    }
+    if (offer)
+      return (
+        main +
+        `<div class="notice">Cello מבקשת אישור נוסף. בדקו את ההודעה לפני המשך.</div><div class="actions">${btn("offer", "קריאת ההודעה", "message-text-outline", "primary")}${btn("cancelOffer", "ביטול")}</div>`
+      );
+    if (pending)
+      return (
+        main +
+        `<div class="actions">${btn("reviewStop", "בדיקת בקשת הסיום", "shield-check-outline", "danger")}${btn("cancelStop", "ביטול הבקשה")}</div>`
+      );
+    if (!ready) return main;
+    return (
+      main +
+      `<div class="actions">${
+        active
+          ? (canExtend
+              ? btn("extend", "הארכה", "timer-plus-outline", "primary")
+              : btn("tomorrow", "תזמון למחר", "calendar-clock", "primary")) +
+            btn("stop", "סיום חניה", "stop-circle-outline", "danger")
+          : btn("start", "הפעלת חניה", "play", "primary") + btn("schedule", "תזמון", "calendar-plus")
+      }</div>`
+    );
+  }
+  costs() {
+    const s = (k) => this.sensor(k);
+    const settled = this.attrs("sensor.cello_settled_today");
+    return (
+      heading("cash-clock", "היום עד כה", "כולל אומדן החניה הפעילה") +
+      `<div class="totals"><b>${amount(s("today_cost"))}</b><span>${duration(s("today_duration"))}</span></div>` +
+      summaryRow("חניה נוכחית", duration(s("current_duration")) + " · " + amount(s("current_cost"))) +
+      summaryRow("חויב בפועל", duration(settled.seconds) + " · " + amount(s("settled_today")))
+    );
+  }
+  renewal() {
+    const a = this.auto,
+      state = this.sensor("auto_status"),
+      on = this.autoOn;
+    const close = a.closes_at;
+    const info =
+      {
+        off: "כבויה",
+        monitoring: !a.prompt_at ? "ממתינה לחניה" : `התראה ב־${clock(a.prompt_at)}`,
+        approved: "ההארכה אושרה",
+        asking: "להאריך את החניה?",
+        final: "סוף שעות התשלום מתקרב",
+        skipped: "הארכה זו דולגה",
+        checking: "בדיקה מול Cello",
+        blocked: "נדרשת בדיקה ב־Cello",
+        offer: "הרכב עדיין חונה באותו מקום?",
+        scheduled: "נקבעה הפעלה למחר",
+      }[state] || "המצב אינו זמין";
+    const control = btn(
+      "switch",
+      "<i></i>",
+      "",
+      "toggle",
+      `role="switch" aria-label="הארכה אוטומטית" aria-checked="${on}" ${ok(this.state("switch.cello_auto_extend")) ? "" : "disabled"}`,
+    );
+    let out = heading(
+      "autorenew",
+      "הארכה אוטומטית",
+      (a.plan_auto_extend === true
+        ? "לחניה זו בלבד · "
+        : on && a.vehicle_suffix
+          ? "רכב ···" + esc(a.vehicle_suffix) + " · "
+          : "") + info,
+      control,
+    );
+    if (["offer", "scheduled"].includes(state)) {
+      out += `<p class="note">${esc(place(a.location))} · ${when(a.tomorrow_at)} · ${amount(a.tomorrow_price)} לשעה</p><div class="actions">${state === "offer" ? btn("approveTomorrow", "תזמון למחר", "calendar-check", "primary") : ""}${btn("cancelTomorrow", state === "offer" ? "לא לתזמן" : "ביטול התזמון")}</div>`;
+    } else if (a.plan_auto_extend === false) out += '<p class="note">הארכה כבויה לחניה המתוזמנת הזאת.</p>';
+    else if (on && close && !a.extends_at && ["monitoring", "final"].includes(state))
+      out += `<p class="note">התשלום מסתיים ב־${clock(close)}. לא תתבצע הארכה נוספת היום.</p>`;
+    else if (on && a.extends_at)
+      out += `<p class="note">ללא תשובה תתבקש הארכה בתשלום ב־${clock(a.extends_at)}.</p>`;
+    else if (on && a.prompt_at && !close && state === "monitoring")
+      out += '<p class="notice">שעות התשלום עדיין בבדיקה.</p>';
+    if (this.available("skip_extension"))
+      out += btn("skip", "דילוג על ההארכה הקרובה", "skip-next-outline", "flat");
+    return out;
+  }
+  scheduleList() {
+    let body = heading(
+      "calendar-clock-outline",
+      "תזמונים",
+      this.plans.length ? "לפי שעון ישראל" : "",
+      btn("schedule", "חדש", "plus", "soft"),
+    );
+    if (this.listError) return body + '<p class="notice">טעינת התזמונים נכשלה. יש לרענן את הלוח.</p>';
+    if (!this.plans.length)
+      return (
+        body +
+        `<div class="empty"><strong>אין תזמונים עתידיים</strong><p>אפשר לבחור מועד אחד או ימים קבועים בשבוע.</p>${btn("weekly", "בחירת ימים קבועים", "calendar-week", "flat")}</div>`
+      );
+    return (
+      body +
+      this.plans
+        .map(
+          (p) => `<article>
+      <strong>${when(p.next_at)}</strong><span>${esc(dayNames(p.weekdays))}</span>
+      <p>${esc(place(p.location))} · רכב ···${esc(p.vehicle.slice(-3))}</p>
+      <p>${amount(nextRate(p))} לשעה · ${p.auto_extend ? "עם הארכה אוטומטית" : "ללא הארכה"} · ${p.reminder_minutes ? `התראה ${p.reminder_minutes} דק׳ מראש` : "ללא תזכורת"}</p>
+      <div class="inline">${btn("edit", "עריכה", "pencil-outline", "flat", `data-id="${esc(p.plan_id)}"`)}${btn("cancel", "ביטול תזמון", "calendar-remove-outline", "flat danger", `data-id="${esc(p.plan_id)}"`)}</div>
+    </article>`,
+        )
+        .join("")
+    );
+  }
+  show(title, html, actions = "") {
+    this.sheet.innerHTML = `<div class="sheet-head"><h2 id="sheet-title">${title}</h2>${btn("close", "", "close", "square", 'aria-label="סגירה"')}</div>
+      <div class="scroll">${html}<p class="error notice" role="alert" hidden></p></div>
+      ${actions ? `<footer>${actions}</footer>` : ""}`;
+    // A rapid second press must never land on a newly inserted confirmation button.
+    for (const button of this.sheet.querySelectorAll(
+      'footer [data-do^="pay"],footer [data-do="save"],footer [data-do="remove"],footer [data-do="enable"]',
+    )) {
+      button.disabled = true;
+      setTimeout(() => {
+        button.disabled = false;
+      }, 700);
+    }
+    if (!this.dialog.open) this.dialog.showModal();
+    this.sheet.querySelector(".scroll").scrollTop = 0;
+  }
+  confirm(title, description, action, label, cls = "primary", back = "close") {
+    this.show(
+      title,
+      description,
+      btn(back, back === "back" ? "עריכה" : "חזרה") + btn(action, label, "", cls),
+    );
+  }
+  async form(kind, plan) {
+    const now = Date.now();
+    const target = now + 3600000;
+    const opening = kind === "tomorrow";
+    const selected = this.attrs("sensor.cello_active_location");
+    const city = selected.city_id ?? locationId(this.state("select.cello_city"));
+    const zoneId = selected.zone_id ?? locationId(this.state("select.cello_zone"));
+    this.cities = (await this.read("get_locations")).cities.sort((a, b) =>
+      a.name.localeCompare(b.name, "he"),
+    );
+    this.draft = {
+      kind,
+      vehicle: ok(this.vehicle) ? this.vehicle : this.vehicles.length === 1 ? this.vehicles[0] : "",
+      city_id: city,
+      zone_id: zoneId,
+      date: opening ? tomorrow() : dateAt(target),
+      time: opening ? "opening" : clock(target),
+      weekdays: kind === "weekly" ? [0, 1, 2, 3, 4] : [],
+      weekly: kind === "weekly",
+      reminder_minutes: 15,
+      auto_extend: this.autoOn && this.auto.vehicle_suffix === this.vehicle?.slice(-3),
+    };
+    if (plan) {
+      const {
+        plan_id,
+        revision,
+        vehicle,
+        city_id,
+        zone_id,
+        date,
+        time,
+        weekdays,
+        reminder_minutes,
+        auto_extend,
+      } = plan;
+      Object.assign(this.draft, {
+        plan_id,
+        revision,
+        vehicle,
+        city_id,
+        zone_id,
+        date: date < dateAt(now) ? dateAt(now) : date,
+        time,
+        weekdays: weekdays.slice(),
+        weekly: !!weekdays.length,
+        reminder_minutes,
+        auto_extend,
+      });
+    }
+    await this.loadZones();
+    this.drawForm();
+  }
+  async loadZones() {
+    const d = this.draft;
+    this.zones = [];
+    this.tariffs = [];
+    if (d.city_id === "") return;
+    this.zones = (await this.read("get_locations", { city_id: +d.city_id })).zones;
+    if (!this.zones.some((z) => z.zone_id === +d.zone_id && d.zone_id !== ""))
+      d.zone_id = this.zones.length === 1 ? this.zones[0].zone_id : "";
+    await this.loadRates();
+  }
+  async loadRates() {
+    const d = this.draft;
+    this.tariffs = [];
+    if (d.city_id === "" || d.zone_id === "") return;
+    const data = await this.read("get_tariffs", { city_id: +d.city_id, zone_id: +d.zone_id });
+    this.tariffs = data.schedules;
+  }
+  rateTable() {
+    const groups = new Map();
+    for (const r of this.tariffs) {
+      const name = (r.CategoryTypeName || "רגיל").trim();
+      const rows = groups.get(name) || [];
+      rows.push(r);
+      groups.set(name, rows);
+    }
+    return Array.from(
+      groups,
+      ([name, rows]) =>
+        `<h3>${esc(name)}</h3>${rows
+          .sort((a, b) => a.DaysOfWeek - b.DaysOfWeek)
+          .map((r) => {
+            const dates = days.filter((_, i) => r.DaysOfWeek & (1 << i));
+            const label =
+              dates.length >= 3 && days.indexOf(dates.at(-1)) - days.indexOf(dates[0]) === dates.length - 1
+                ? dates[0] + "–" + dates.at(-1)
+                : dates.join(", ");
+            return (
+              summaryRow(
+                `${label} · <bdi>${esc(isoTime(r.BeginAt))}–${esc(isoTime(r.EndAt))}</bdi>`,
+                amount(r.HourPrice) + " לשעה",
+              ) +
+              (r.ParkingMaxTime ? `<small>עד ${esc(r.ParkingMaxTime)} דקות</small>` : "") +
+              (r.ExtraText ? `<p>${esc(r.ExtraText)}</p>` : "")
+            );
+          })
+          .join("")}`,
+    ).join("");
+  }
+  drawForm() {
+    const d = this.draft;
+    if (!d) return;
+    const schedule = !["rates", "start"].includes(d.kind);
+    const isOpening = d.time === "opening";
+    const cityOptions = [["", "בחירת עיר"], ...this.cities.map((c) => [c.city_id, c.name])];
+    const zoneOptions = [["", "בחירת אזור"], ...this.zones.map((z) => [z.zone_id, z.name])];
+    const location = `<div class="row">${field("vehicle", "רכב", [["", "בחירת רכב"], ...this.vehicles.map((v) => [v, v])], d.vehicle)}${field("city_id", "עיר", cityOptions, d.city_id)}</div>
+      ${field("zone_id", "אזור חניה", zoneOptions, d.zone_id)}`;
+    const title = d.plan_id
+      ? "עריכת תזמון"
+      : schedule
+        ? "תזמון חניה"
+        : d.kind === "rates"
+          ? "ערים ותעריפים"
+          : "הפעלת חניה";
+    const table = this.tariffs.length ? this.rateTable() : "";
+    if (!schedule) {
+      this.show(
+        title,
+        location + table + (d.zone_id !== "" && !table ? '<p class="notice">התעריפים אינם זמינים.</p>' : ""),
+        btn("scheduleHere", "תזמון כאן", "calendar-plus", d.kind === "rates" ? "primary" : "") +
+          btn("checkStart", "הפעלה עכשיו", "play", d.kind === "rates" ? "" : "primary"),
+      );
+      return;
+    }
+    const weekly = d.weekly;
+    const tabs = `<div class="segmented">${btn("once", "חד־פעמי", "", !weekly ? "chosen" : "", `aria-pressed="${!weekly}"`)}${btn("repeat", "חזרה שבועית", "", weekly ? "chosen" : "", `aria-pressed="${weekly}"`)}</div>`;
+    const dates = `<div class="row"><label>${weekly ? "החל מתאריך" : "תאריך"}<input name="date" type="date" min="${dateAt(Date.now())}" value="${esc(d.date)}" required></label>
+      <label>שעה בישראל${isOpening ? btn("manual", "לפי הפתיחה", "clock-outline", "soft") : `<input name="time" type="time" value="${esc(d.time)}" required>`}</label></div>
+      <label class="line"><input type="checkbox" name="opening" ${isOpening ? "checked" : ""}>בתחילת שעות התשלום</label>`;
+    const week = weekly
+      ? `<div class="week" role="group" aria-label="ימים בשבוע">${days.map((name, i) => btn("day", name, "", d.weekdays.includes(i) ? "chosen" : "", `data-id="${i}" aria-pressed="${d.weekdays.includes(i)}"`)).join("")}</div>`
+      : "";
+    const reminder = field(
+      "reminder_minutes",
+      "תזכורת לטלפון",
+      [0, 5, 10, 15, 30, 60].map((t) => [t, t ? t + " דקות לפני ההפעלה" : "ללא תזכורת"]),
+      d.reminder_minutes,
+    );
+    const auto = `<label class="line"><input type="checkbox" name="auto_extend" ${d.auto_extend ? "checked" : ""}>הארכה אוטומטית לחניה זו</label>`;
+    const tariff = table ? `<details><summary>תעריפי האזור</summary>${table}</details>` : "";
+    const savedScroll = this.dialog.open ? this.sheet.querySelector(".scroll")?.scrollTop : 0;
+    this.show(
+      title,
+      tabs + week + dates + location + reminder + auto + tariff,
+      btn("preview", "בדיקת מועד ותעריף", "calendar-search", "primary"),
+    );
+    this.sheet.querySelector(".scroll").scrollTop = savedScroll || 0;
+  }
+  async change(el) {
+    if (el.name === "selected") {
+      if (el.value)
+        await this.service(
+          "select_option",
+          { entity_id: "select.cello_vehicle", option: el.value },
+          "select",
+        );
+      return;
+    }
+    const d = this.draft;
+    if (!d || !el.name || el.name === "reference") return;
+    if (el.name === "vehicle" && el.value !== d.vehicle) d.auto_extend = false;
+    if (el.name === "opening") {
+      d.time = el.checked ? "opening" : clock(Date.now() + 3600000);
+      this.drawForm();
+      return;
+    }
+    d[el.name] = el.type === "checkbox" ? el.checked : el.value;
+    if (el.name === "vehicle") {
+      this.drawForm();
+      return;
+    }
+    if (el.name === "city_id" || el.name === "zone_id") {
+      try {
+        if (el.name === "city_id") {
+          d.zone_id = "";
+          await this.loadZones();
+        } else await this.loadRates();
+      } finally {
+        if (this.dialog.open) this.drawForm();
+      }
+    }
+  }
+  validatePlace() {
+    const d = this.draft;
+    if (!d.vehicle || d.city_id === "" || d.zone_id === "") throw Error("יש לבחור רכב, עיר ואזור חניה.");
+    return { vehicle: d.vehicle, city_id: +d.city_id, zone_id: +d.zone_id };
+  }
+  async preview() {
+    const d = this.draft;
+    const data = this.validatePlace();
+    if (!d.date || !d.time) throw Error("יש לבחור תאריך ושעה.");
+    if (d.weekly && !d.weekdays.length) throw Error("יש לבחור לפחות יום אחד בשבוע.");
+    Object.assign(data, {
+      date: d.date,
+      time: d.time,
+      weekdays: d.weekly ? d.weekdays : [],
+      auto_extend: d.auto_extend,
+      reminder_minutes: +d.reminder_minutes,
+    });
+    if (d.plan_id) Object.assign(data, { plan_id: d.plan_id, revision: d.revision });
+    const p = await this.read("preview_plan", data);
+    if (!this.dialog.open) return;
+    this.review = p;
+    const overlap = (this.attrs("sensor.cello_active_sessions").sessions || []).some(
+      (s) => s.vehicle === p.vehicle && Date.parse(s.ends) > Date.parse(p.next_at),
+    );
+    const rates = p.rates
+      .map((r) => {
+        const time = p.time === "opening" ? r.opens : p.time;
+        const mins = (v) => Number(v.slice(0, 2)) * 60 + Number(v.slice(3, 5));
+        const duration = Math.min(r.max_minutes || Infinity, mins(r.closes) - mins(time));
+        return (
+          summaryRow(`יום ${days[r.weekday]} · <bdi>${time}–${r.closes}</bdi>`, amount(r.price) + " לשעה") +
+          `<small>עד ${duration} דקות בהפעלה הראשונה · אומדן ${amount((r.price * duration) / 60)}</small>`
+        );
+      })
+      .join("");
+    this.confirm(
+      "אישור תזמון בתשלום",
+      `<h3>${esc(p.location)}</h3>${summaryRow("רכב", esc(p.vehicle))}
+      ${summaryRow("הפעלה קרובה", when(p.next_at))}${summaryRow("חזרה", dayNames(p.weekdays))}
+      ${summaryRow("התראה", p.reminder_minutes ? p.reminder_minutes + " דקות מראש" : "ללא תזכורת")}
+      ${summaryRow("הארכה אוטומטית", p.auto_extend ? "כן, בתשלום" : "לא")}
+      <h3>תעריף ייחוס ושעת סיום התשלום</h3>${rates}
+      ${overlap ? '<p class="notice">המועד חופף לחניה הפעילה. אם עדיין תהיה חניה לרכב, ההפעלה תידלג.</p>' : ""}
+      <p class="explain">${p.weekdays.length ? "ההפעלה תחזור בכל שבוע עד לביטול. חגים וערבי חג יידלגו. " : ""}החיוב בפועל נקבע ב־Cello לפי הזכאות. ${p.auto_extend ? "ללא תגובה תתבקש הארכה נוספת בתשלום. " : ""}אם הרכב זז, יש לבטל לפני המועד.</p>`,
+      "save",
+      p.weekdays.length ? "אישור תזמון שבועי בתשלום" : "אישור תזמון בתשלום",
+      "primary",
+      "back",
+    );
+  }
+  async commit(method, args, message) {
+    this.epoch = (this.epoch || 0) + 1;
+    const result = await this.read(method, { ...args, confirm: true });
+    this.plans = result.plans;
+    this.listError = false;
+    this.dialog.close();
+    this.notice(message);
+  }
+  currentDetails() {
+    return (
+      summaryRow("רכב", esc(this.vehicle)) +
+      summaryRow("מקום", esc(this.sensor("active_location"))) +
+      summaryRow("בתוקף עד", clock(this.sensor("parking_ends")))
+    );
+  }
+  async action(key, id) {
+    const p = this.plans.find((item) => item.plan_id === id);
+    switch (key) {
+      case "close":
+        this.dialog.close();
+        return;
+      case "refresh":
+        await this.press("refresh");
+        this.plans = (await this.read("list_plans")).plans;
+        this.listError = false;
+        this.notice("נתוני החניה עודכנו");
+        return;
+      case "rates":
+      case "start":
+      case "hour":
+      case "tomorrow":
+      case "weekly":
+      case "schedule":
+        return this.form(key);
+      case "edit":
+        return this.form(key, p);
+      case "scheduleHere":
+        this.validatePlace();
+        this.draft.kind = "schedule";
+        return this.drawForm();
+      case "back":
+        return this.drawForm();
+      case "repeat":
+      case "once":
+        this.draft.weekly = key === "repeat";
+        return this.drawForm();
+      case "manual":
+        this.draft.time = clock(Date.now() + 3600000);
+        return this.drawForm();
+      case "day": {
+        const list = this.draft.weekdays;
+        this.draft.weekdays = list.includes(+id) ? list.filter((n) => n !== +id) : [...list, +id].sort();
+        this.drawForm();
+        this.sheet.querySelector('[data-id="' + id + '"]')?.focus({ preventScroll: true });
+        return;
+      }
+      case "preview":
+        return this.preview();
+      case "save":
+        return this.commit(
+          "save_plan",
+          { preview_id: this.review.preview_id },
+          this.review.plan_id ? "התזמון עודכן" : "התזמון נשמר",
+        );
+      case "cancel":
+        this.removing = { plan_id: p.plan_id, revision: p.revision };
+        return this.confirm(
+          "ביטול תזמון",
+          `<h3>${esc(p.location)}</h3>${summaryRow("רכב", esc(p.vehicle))}${summaryRow("הפעלה קרובה", when(p.next_at))}${summaryRow("חזרה", dayNames(p.weekdays))}<p class="explain">${p.weekdays.length ? "כל מועדי הסדרה יבוטלו. " : ""}החניה הפעילה תישאר בתוקף.</p>`,
+          "remove",
+          "ביטול התזמון",
+          "danger",
+        );
+      case "remove":
+        return this.commit("cancel_plan", this.removing, "התזמון בוטל");
+      case "checkStart": {
+        const data = this.validatePlace();
+        if (!this.tariffs.length) throw Error("יש לאמת את התעריפים לפני הפעלה.");
+        if (this.attrs("sensor.cello_active_sessions").sessions?.some((s) => s.vehicle === data.vehicle))
+          throw Error("כבר קיימת חניה פעילה לרכב.");
+        this.startData = data;
+        const city = this.cities.find((c) => c.city_id === data.city_id),
+          z = this.zones.find((item) => item.zone_id === data.zone_id);
+        return this.confirm(
+          "הפעלת חניה בתשלום",
+          summaryRow("רכב", esc(data.vehicle)) +
+            summaryRow("עיר", esc(city.name)) +
+            summaryRow("אזור", esc(z.name)) +
+            this.rateTable(),
+          "payStart",
+          "הפעלה בתשלום",
+          "primary",
+          "back",
+        );
+      }
+      case "payStart":
+        if (this.vehicle !== this.startData.vehicle) {
+          await this.service(
+            "select_option",
+            { entity_id: "select.cello_vehicle", option: this.startData.vehicle },
+            "select",
+          );
+        }
+        await this.service("start_parking", { ...this.startData, confirm: true });
+        break;
+      case "extend":
+        this.extendUntil = this.sensor("parking_ends");
+        this.extension = { session_id: this.session, vehicle: this.vehicle };
+        return this.confirm(
+          "הארכת חניה",
+          this.currentDetails() + '<p class="explain">הארכה כרוכה בתשלום לפי תעריף האזור.</p>',
+          "payExtend",
+          "הארכה בתשלום",
+        );
+      case "payExtend":
+        if (
+          !this.active ||
+          !this.session ||
+          this.extension.session_id !== this.session ||
+          this.extension.vehicle !== this.vehicle ||
+          this.extendUntil !== this.sensor("parking_ends")
+        )
+          throw Error("החניה השתנתה. יש לבדוק את שעת הסיום מחדש.");
+        await this.service("extend_parking", { ...this.extension, confirm: true });
+        break;
+      case "stop": {
+        const data = { vehicle: this.vehicle, session_id: this.session, confirm: true };
+        const details = this.currentDetails();
+        const result = await this.read("request_stop", data);
+        if (!result?.pending || data.session_id !== result.session_id) throw Error("החניה השתנתה. יש לרענן.");
+        this.stopId = data.session_id;
+        this.stopExpiry = result.expires_at;
+        return this.stopPrompt(details);
+      }
+      case "reviewStop":
+        this.stopExpiry = this.attrs("binary_sensor.cello_stop_pending").expires_at;
+        this.stopId = this.attrs("binary_sensor.cello_stop_pending").session_id;
+        if (!this.stopId || this.stopId !== this.session) throw Error("יש לבדוק את בקשת הסיום.");
+        return this.stopPrompt(this.currentDetails());
+      case "payStop":
+        if (
+          !this.stopExpiry ||
+          Date.parse(this.stopExpiry) <= Date.now() ||
+          this.stopExpiry !== this.attrs("binary_sensor.cello_stop_pending").expires_at ||
+          !this.stopId ||
+          this.stopId !== this.session ||
+          this.stopId !== this.attrs("binary_sensor.cello_stop_pending").session_id
+        )
+          throw Error("האישור פג או שהחניה השתנתה.");
+        await this.press("confirm_stop");
+        break;
+      case "cancelStop":
+        await this.press("cancel_stop");
+        this.dialog.close();
+        this.notice("בקשת הסיום בוטלה");
+        return;
+      case "switch":
+        if (this.autoOn)
+          return this.confirm(
+            "כיבוי הארכה אוטומטית",
+            "כיבוי המתג יבטל גם הפעלת בוקר שאושרה דרך התראת סוף היום. תזמונים נפרדים יישארו בתוקף.",
+            "disable",
+            "כיבוי",
+          );
+        this.switchCar = this.vehicle;
+        return this.confirm(
+          "הארכה אוטומטית",
+          `לרכב ${esc(this.vehicle)} תישלח שאלה 30 דקות לפני הסיום. אם לא תתקבל תשובה, תתבקש הארכה בתשלום 5 דקות לפני הסיום. ההגדרה תישמר גם לחניות הבאות.`,
+          "enable",
+          "אישור הארכות בתשלום",
+        );
+      case "enable":
+      case "disable":
+        if (key === "enable" && this.switchCar !== this.vehicle) throw Error("בחירת הרכב השתנתה.");
+        await this.service(
+          key === "enable" ? "turn_on" : "turn_off",
+          { entity_id: "switch.cello_auto_extend" },
+          "switch",
+        );
+        this.dialog.close();
+        this.notice("ההגדרה נשמרה");
+        return;
+      case "skip":
+        await this.press("skip_extension");
+        this.notice("ההארכה הקרובה בוטלה");
+        return;
+      case "approveTomorrow":
+        this.morning = JSON.stringify(this.auto);
+        return this.confirm(
+          "תזמון למחר",
+          `הרכב שמסתיים ב־${esc(this.auto.vehicle_suffix)} עדיין חונה ב${esc(this.auto.location)}?${summaryRow("הפעלה", when(this.auto.tomorrow_at))}${summaryRow("תעריף לשעה", amount(this.auto.tomorrow_price))}`,
+          "payTomorrow",
+          "אישור תזמון בתשלום",
+        );
+      case "payTomorrow":
+        if (this.morning !== JSON.stringify(this.auto)) throw Error("הפרטים השתנו.");
+        await this.press("schedule_tomorrow");
+        this.dialog.close();
+        this.notice("ההפעלה למחר נקבעה");
+        return;
+      case "cancelTomorrow":
+        await this.press("cancel_tomorrow");
+        this.notice("לא תופעל חניה בהצעת הבוקר");
+        return;
+      case "offer": {
+        let message = "";
+        try {
+          await this.press("review_offer");
+        } catch (e) {
+          message = e.message;
+        }
+        return this.show(
+          "הודעה מ־Cello",
+          `<p class="explain">${esc(message)}</p><label>קוד ההצעה מההודעה<input name="reference" maxlength="6" autocomplete="off"></label>`,
+          btn("cancelOffer", "ביטול") + btn("payOffer", "אישור בתשלום", "", "primary"),
+        );
+      }
+      case "cancelOffer":
+        await this.press("cancel_offer");
+        this.dialog.close();
+        return;
+      case "payOffer":
+        await this.service(
+          "set_value",
+          {
+            entity_id: "text.cello_offer_reference",
+            value: this.sheet.querySelector("[name=reference]").value,
+          },
+          "text",
+        );
+        await this.press("confirm_offer");
+        break;
+    }
+    this.dialog.close();
+    this.notice("הפעולה אומתה מול Cello");
+  }
+  stopPrompt(details) {
+    this.show(
+      "אישור סיום חניה",
+      details +
+        '<p class="notice">האישור יסיים את החניה עכשיו ויסגור אותה לחיוב. הבקשה בתוקף ל־60 שניות.</p>',
+      btn("cancelStop", "להשאיר פעילה") + btn("payStop", "לסיים עכשיו", "", "danger"),
+    );
+  }
+}
+
+const styles = /* CSS */ `
+:host{display:block;--bg:#f3f7f9;--surface:#fff;--ink:#18364a;--muted:#637789;--line:#dce6ec;--accent:#126b72;--soft:#e8f3f2;--warning:#a55d16;--warning-bg:#fff7e9;--red:#a43b35;--on-accent:white;font-family:Arial,"Noto Sans Hebrew",sans-serif}
+*{box-sizing:border-box}main{background:var(--bg);color:var(--ink);font-size:15px;line-height:1.45;padding:32px clamp(16px,3.2vw,56px) 26px;min-height:calc(100dvh - 56px);color-scheme:light}
+main[data-dark=true]{--bg:#17232d;--surface:#202f3b;--ink:#edf5f9;--muted:#adbfcc;--line:#354957;--accent:#75d3d4;--soft:#293f47;--warning:#f3c37d;--warning-bg:#3b3328;--red:#ffafa5;--on-accent:#152c38;color-scheme:dark}
+[hidden]{display:none!important}.page{max-width:1400px;margin:auto;container-type:inline-size}h1,h2,h3,p{margin:0}h1{font-size:clamp(27px,3vw,38px);line-height:1.2;letter-spacing:-1.2px}h2{font-size:20px;line-height:1.3}h3{font-size:16px;margin:16px 0 6px}p,small,.timeline,.note,.pair>span{color:var(--muted);font-size:13px}p,span,strong,b,h2,h3{overflow-wrap:anywhere}small{display:block}
+button,select,input,summary{-webkit-tap-highlight-color:transparent;touch-action:manipulation;cursor:pointer;color:inherit;font:inherit}
+button,input,select{background:var(--surface);border-radius:12px;border:1px solid var(--line);padding:10px 13px;min-height:44px;min-width:0}
+button{display:inline-flex;align-items:center;justify-content:center;gap:8px;line-height:1.3;font-weight:600}
+button:hover:enabled,summary:hover,select:hover{border-color:var(--accent);color:var(--accent);background:var(--soft)}
+button:focus-visible,select:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button:disabled{opacity:.5;cursor:not-allowed}
+main[aria-busy=true] button{pointer-events:none;cursor:wait}main[aria-busy=true] footer .primary{opacity:.6}
+button.primary,button.chosen{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}button.primary:hover{background:var(--accent);color:var(--on-accent);filter:brightness(1.1)}
+button.danger{color:var(--red)}button.soft,nav button:first-child{background:var(--soft);color:var(--accent);border-color:transparent}
+.flat{padding:6px 2px;border:0;color:var(--accent);background:transparent;font-size:14px}
+ha-icon{display:inline-flex;width:22px;height:22px;--mdc-icon-size:22px;flex:none;pointer-events:none}
+button *{pointer-events:none}.grow{flex:1;min-width:0}
+header,.tools,.vehicle,.head,.badge,.timeline,.pair,.note,.actions,.inline,.totals,.sheet-head,footer,.line,.check,.metrics,.segmented,.rates{display:flex;align-items:center;gap:12px}
+header,.timeline,.pair,.totals,.sheet-head{justify-content:space-between}
+header{margin-bottom:26px}.date{font-size:14px;margin-bottom:6px}.tools{gap:10px}.vehicle{background:var(--surface);border:1px solid var(--line);padding-inline-start:13px;border-radius:12px;gap:0;color:var(--accent)}.vehicle select{border:0;width:auto;max-width:175px;direction:ltr;min-height:42px;font-weight:600;color:var(--ink);padding:6px}
+.square{width:44px;padding:0;color:var(--accent)}
+nav,.grid,.column,.row,.week{display:grid;gap:20px;align-items:start;min-width:0}
+nav{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:24px;align-items:stretch}
+nav button{justify-content:flex-start;text-align:right;padding:17px 20px;border-radius:15px;gap:14px}
+nav button>ha-icon:first-child{--mdc-icon-size:27px;width:27px;height:27px;color:var(--accent)}
+nav button>ha-icon:last-child,.rates ha-icon:last-child{margin-inline-start:auto;--mdc-icon-size:18px;width:18px;color:var(--muted)}
+nav strong{font-size:16px;color:var(--ink);display:block}nav small{font-size:12px;font-weight:400;margin-top:4px}
+.grid{grid-template-columns:minmax(0,7fr) minmax(0,5fr)}
+section,.rates{border:1px solid var(--line);background:var(--surface);border-radius:20px;padding:24px;min-width:0;overflow:hidden}
+.tile{display:grid;place-items:center;width:42px;height:42px;flex:none;border-radius:13px;color:var(--accent);background:var(--soft)}.head p{font-size:13px;margin-top:3px}.badge{padding:6px 10px;gap:4px;border:1px solid var(--line);border-radius:30px;white-space:nowrap;font-size:13px;color:var(--accent);font-weight:600}
+.badge ha-icon,.check ha-icon,.flat ha-icon{width:17px;height:17px;--mdc-icon-size:17px}
+.metrics{margin:28px 0 20px;gap:0;text-align:center}.metrics>div{flex:1}.metrics>div+div{border-inline-start:1px solid var(--line)}.metrics strong,.totals b{font-size:clamp(30px,4vw,54px);display:block;letter-spacing:-1.7px;line-height:1.25;font-variant-numeric:tabular-nums;margin-top:3px}
+.metrics div+div strong{font-size:clamp(25px,3.2vw,42px)}
+.track{height:7px;border-radius:20px;background:var(--soft);overflow:hidden}.track i{display:block;height:100%;background:var(--accent);border-radius:20px}
+.timeline{margin-top:8px}.timeline span:nth-child(2){font-size:12px}.note{gap:6px 20px;flex-wrap:wrap;justify-content:space-between;margin-top:15px;font-size:14px}
+.actions{margin-top:20px}.actions button{flex:1;min-height:47px}.check{gap:5px;margin-top:15px;font-size:12px}.check ha-icon{color:var(--accent)}
+.totals{margin:16px 0}.totals b{font-size:34px}.totals span{font-size:19px}
+.pair{padding:11px 0;border-top:1px solid var(--line);font-size:14px}.pair b{text-align:left}.pair>span{flex-shrink:0;max-width:52%}
+article{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}article>span{display:inline-block;margin-inline-start:10px;font-size:13px;color:var(--accent)}article p{margin-top:6px}.inline{gap:16px}
+.empty{padding:18px 0 0;margin-top:16px;border-top:1px solid var(--line)}.empty p{margin-top:4px}.empty button{margin-top:4px}.rates{justify-content:flex-start;padding:18px 22px;font-size:16px}.rates ha-icon{color:var(--accent)}
+.toggle{width:52px;min-height:44px;position:relative;border:none;background:none;padding:0}
+.toggle:before,.toggle i{content:"";position:absolute;border-radius:20px}.toggle:before{background:var(--muted);width:49px;height:29px}.toggle i{background:var(--surface);width:23px;height:23px;left:5px}
+.toggle[aria-checked=true]:before{background:var(--accent)}.toggle[aria-checked=true] i{left:24px}
+.toast{position:fixed;inset:auto 12px max(20px,env(safe-area-inset-bottom));margin:auto;max-width:490px;padding:15px 18px;border-radius:14px;background:var(--ink);color:var(--surface);z-index:5;overflow-wrap:anywhere;white-space:pre-wrap}
+dialog{margin:auto;background:var(--surface);color:var(--ink);padding:0;border:none;border-radius:22px;box-shadow:0 14px 64px #102c4133;width:min(560px,calc(100vw - 32px));max-width:100vw;max-height:94dvh;overflow:hidden}
+dialog::backdrop{background:#0c23375c}.sheet{display:flex;flex-direction:column;max-height:94dvh}.sheet-head,footer{padding:16px 24px;flex:none}footer{border-top:1px solid var(--line);padding-bottom:max(16px,env(safe-area-inset-bottom))}.sheet-head{border-bottom:1px solid var(--line)}.sheet-head button{border:0;background:var(--bg);border-radius:50%}
+.scroll{overflow:auto;overscroll-behavior:contain;padding:18px 24px 20px;min-height:0}
+footer button{flex:1;min-height:48px}footer button.primary{flex:2}
+.row{grid-template-columns:1fr 1fr;gap:12px}.scroll label{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:14px;font-weight:600;margin:0 0 14px}
+input,select{width:100%;font-size:16px;font-weight:400;max-width:100%;text-overflow:ellipsis}input[type=date],input[type=time]{direction:ltr;min-height:46px;text-align:center;appearance:none}
+.scroll label.line{flex-direction:row;align-items:center;min-height:44px;gap:10px;margin:0 0 10px}input[type=checkbox]{width:20px;height:20px;min-height:20px;flex:none;accent-color:var(--accent);padding:0;margin:0}
+.segmented{background:var(--bg);border-radius:14px;padding:4px;gap:4px;margin-bottom:16px}.segmented button{flex:1;border:none;background:transparent;font-size:14px}.segmented button.chosen{background:var(--surface);color:var(--accent);box-shadow:0 1px 4px #18364a16}
+.week{grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;margin-bottom:14px}.week button{padding:0}
+details{padding-top:4px;border-top:1px solid var(--line)}summary{padding:12px 0;color:var(--accent);font-weight:600}
+.notice,.explain{padding:13px 15px;margin:14px 0 0;border-radius:12px;font-size:14px;white-space:pre-wrap}.notice{background:var(--warning-bg);color:var(--warning)}.explain{background:var(--soft);color:var(--ink)}.warn{color:var(--red)}
+@container (max-width:920px){.grid,.column{gap:16px}section{padding:18px}.head{gap:9px}h2{font-size:18px}nav{gap:10px}nav button{padding:14px;gap:10px}nav strong{font-size:15px}nav button>ha-icon:last-child{display:none}.head .soft{padding:8px;font-size:13px}}
+@container (max-width:760px){
+.grid{grid-template-columns:minmax(0,1fr)}nav{grid-template-columns:minmax(0,1fr) minmax(0,1fr);margin-bottom:14px}
+nav button:first-child{grid-column:1/-1}nav button:first-child ha-icon:last-child{display:inline-flex}
+nav button:not(:first-child) small{display:none}nav button:not(:first-child){justify-content:center;padding:11px 6px;gap:6px}
+nav button:not(:first-child) .grow{flex:none}nav button:not(:first-child) ha-icon{width:20px;height:20px;--mdc-icon-size:20px}
+.metrics strong{font-size:44px}.metrics div+div strong{font-size:33px}
+}
+@media(max-width:700px){
+main{padding:16px 14px max(20px,env(safe-area-inset-bottom))}header{margin-bottom:16px;gap:6px}.date{font-size:11px;margin-bottom:5px}h1{font-size:25px;letter-spacing:-.6px}.tools{gap:6px}.vehicle{padding-inline-start:6px}.vehicle select{padding:4px;font-size:14px;max-width:124px}.vehicle ha-icon{--mdc-icon-size:19px;width:19px;height:19px}
+section{padding:16px;border-radius:18px}.grid,.column{gap:14px}.tile{width:34px;height:34px;border-radius:11px}.tile ha-icon{width:20px;height:20px;--mdc-icon-size:20px}.head p{font-size:12px}h2{font-size:18px}
+.metrics{margin:20px 0 16px}.badge{font-size:12px;padding:5px 8px}.actions{gap:8px;margin-top:16px}.actions button{font-size:14px;padding:10px 6px;gap:5px}.note{font-size:13px;gap:5px 10px}.totals b{font-size:29px}
+dialog{width:100%;margin:auto 0 0;max-height:calc(100dvh - 20px);border-radius:24px 24px 0 0}.sheet{max-height:calc(100dvh - 20px)}.sheet-head,footer{padding:12px 16px}.scroll{padding:16px}.sheet-head button{min-height:40px;width:40px}footer{padding-bottom:max(16px,env(safe-area-inset-bottom));gap:8px}footer button{padding:9px 8px;font-size:14px}
+}
+@media(max-width:375px){.vehicle ha-icon{display:none}h1{font-size:22px}.metrics strong{font-size:37px}.metrics div+div strong{font-size:28px}.head{gap:6px}.badge ha-icon{display:none}.actions button{font-size:13px}.week{gap:3px}.week button{border-radius:9px}.row{gap:8px}.scroll input,.scroll select{padding:8px 5px}}
+`;
+
+if (!customElements.get("cello-parking-card")) customElements.define("cello-parking-card", CelloParkingCard);

@@ -101,3 +101,92 @@ public_tariffs:
     city:
       selector:
         text: {}
+list_plans:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+preview_plan:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    city_id:
+      required: true
+      selector:
+        number:
+          min: 0
+          mode: box
+    zone_id:
+      required: true
+      selector:
+        number:
+          min: 0
+          mode: box
+    date:
+      required: true
+      selector:
+        date: {}
+    time:
+      required: true
+      selector:
+        text: {}
+    weekdays:
+      required: true
+      selector:
+        object: {}
+    reminder_minutes:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 60
+          mode: box
+    auto_extend:
+      required: true
+      selector:
+        boolean: {}
+    plan_id:
+      selector:
+        text: {}
+    revision:
+      selector:
+        text: {}
+save_plan:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    preview_id:
+      required: true
+      selector:
+        text: {}
+    confirm:
+      required: true
+      selector:
+        boolean: {}
+cancel_plan:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    plan_id:
+      required: true
+      selector:
+        text: {}
+    revision:
+      required: true
+      selector:
+        text: {}
+    confirm:
+      required: true
+      selector:
+        boolean: {}

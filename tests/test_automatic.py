@@ -69,6 +69,7 @@ class Simulation:
             client=Mock(spec=CelloClient),
         )
         self.c.entry.entry_id = "test-account"
+        self.c.planner.conflicts.return_value = False
         self.c.location_name.return_value = "אזור בדיקה"
         self.c.stats.rates.return_value = [WEEK, FRIDAY]
         self.c.client.tariffs.return_value = [WEEK, FRIDAY]
@@ -488,3 +489,186 @@ async def test_enabling_requires_owned_phone_and_car(sim, problem):
         await sim.auto.enable(OWNER)
     assert not sim.auto.enabled
     sim.c.change.assert_not_awaited()
+
+
+async def planned(sim, auto_extend, *, session=SESSION, guard=lambda p: True, fail=False):
+    """Replace only the scheduled start. Renewal attempts continue through Simulation.change."""
+    params = {
+        "vehicle": session.vehicle,
+        "city_id": session.city_id,
+        "zone_id": session.zone_id,
+        "confirm": True,
+    }
+
+    async def start(action, data, *, guard, user_id):
+        assert (action, data, user_id) == ("start_parking", params, OWNER)
+        if not guard(None):
+            raise ServiceValidationError("vetoed")
+        if sim.auto.state.get("vehicle") == session.vehicle:
+            assert sim.saved.get("pending_skip")
+        sim.c.data = [session]
+        if fail:
+            raise HomeAssistantError("uncertain result")
+        return {"verified": True, "app_verified": True, "parking": session.summary()}
+
+    sim.c.change.side_effect = start
+    try:
+        return await sim.auto.start_planned(OWNER, sim.phone.entry_id, params, auto_extend, guard)
+    finally:
+        sim.c.change.side_effect = sim.change
+
+
+async def test_plan_skip_binds_to_transaction_through_reboot_and_manual_extension(sim):
+    result = await planned(sim, False)
+    assert result["app_verified"] and sim.auto.enabled
+    assert sim.auto.attributes["plan_auto_extend"] is False
+    assert not sim.auto.manages(CAR)
+    sim.auto.close()
+    await sim.boot()
+    await sim.at(PROMPT, SESSION)
+    await sim.at(EXTEND, SESSION)
+    await sim.at(END, FINAL)
+    await sim.at(CLOSE - 30 * MINUTE, FINAL)
+    assert sim.auto.status == "skipped"
+    assert not sim.writes
+    sim.send.assert_not_awaited()
+    await sim.at(CLOSE)
+    assert sim.auto.enabled and sim.auto.attributes["plan_auto_extend"] is None
+    await sim.at(TOMORROW.end - 30 * MINUTE, TOMORROW)
+    assert set(sim.actions()) == {"yes", "skip"}
+
+
+async def test_temporary_renewal_matches_one_session_and_restores_off_after_extension(sim):
+    await sim.auto.disable(OWNER)
+    await planned(sim, True)
+    assert sim.auto.enabled and sim.auto.attributes["plan_auto_extend"] is True
+    await sim.at(PROMPT, SESSION)
+    sim.auto.close()
+    await sim.boot()
+    await sim.at(EXTEND, SESSION)
+    assert [action for action, _ in sim.writes] == ["extend_parking"]
+    await sim.at(CLOSE - 30 * MINUTE, FINAL)
+    assert sim.auto.status == "final"
+    await sim.at(CLOSE)
+    assert not sim.auto.enabled and sim.saved == {}
+    assert sim.actions() == {}
+    await sim.at(TOMORROW.end - 30 * MINUTE, TOMORROW)
+    assert sim.auto.status == "off"
+
+
+@pytest.mark.parametrize("parked", [[], [replace(SESSION, id=123)], [replace(SESSION, zone_id=123)]])
+async def test_temporary_renewal_does_not_transfer_to_another_transaction(sim, parked):
+    await sim.auto.disable(OWNER)
+    await planned(sim, True)
+    await sim.at(PROMPT, *parked)
+    assert not sim.auto.enabled and not sim.writes
+    sim.send.assert_not_awaited()
+
+
+async def test_consecutive_plans_never_turn_a_temporary_setting_into_a_standing_one(sim):
+    await sim.auto.disable(OWNER)
+    await planned(sim, True)
+    sim.c.data = []
+    await planned(sim, False, session=replace(SESSION, id=42))
+    assert sim.saved == {}
+    await sim.at(PROMPT, SESSION)
+    assert not sim.auto.enabled and not sim.writes
+
+
+async def test_plan_matching_standing_preference_keeps_it(sim):
+    await planned(sim, True)
+    await sim.at(PROMPT, SESSION)
+    assert sim.auto.status == "asking" and sim.auto.attributes["plan_auto_extend"] is None
+    await sim.at(EXTEND, SESSION)
+    assert len(sim.writes) == 1
+    await sim.at(CLOSE)
+    assert sim.auto.enabled
+
+
+async def test_plan_cannot_move_an_existing_preference_or_replace_another_owner(sim):
+    car2 = replace(SESSION, vehicle="00000002")
+    with pytest.raises(ServiceValidationError):
+        await planned(sim, True, session=car2)
+    sim.c.change.assert_not_awaited()
+    previous = sim.saved.copy()
+    await planned(sim, False, session=car2)
+    assert sim.saved == previous
+    sim.phone.data["user_id"] = "another"
+    with pytest.raises(ServiceValidationError):
+        sim.auto.check_plan("another", sim.phone.entry_id, CAR, False)
+    assert sim.saved == previous
+
+
+async def test_interrupted_plan_skip_still_suppresses_renewal(sim):
+    with pytest.raises(HomeAssistantError):
+        await planned(sim, False, fail=True)
+    assert "pending_skip" in sim.saved
+    sim.auto.close()
+    await sim.boot()
+    await sim.at(PROMPT, SESSION)
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.status == "skipped" and not sim.writes
+    await sim.at(END)
+    assert sim.auto.enabled and sim.auto.attributes["plan_auto_extend"] is None
+    sim.send.assert_not_awaited()
+
+
+async def test_vetoed_plan_preserves_original_preferences(sim):
+    previous = sim.saved.copy()
+    with pytest.raises(ServiceValidationError):
+        await planned(sim, False, guard=lambda p: False)
+    assert sim.saved == previous
+    await sim.at(PROMPT, SESSION)
+    assert sim.auto.status == "asking"
+
+
+async def test_plan_memory_must_be_durable_before_starting(sim):
+    sim.store.async_save.side_effect = OSError()
+    with pytest.raises(OSError):
+        await planned(sim, False)
+    sim.c.change.assert_not_awaited()
+
+
+async def test_pending_plan_reconciles_before_a_concurrent_renewal_job(sim):
+    jobs = []
+    sim.c.entry.async_create_background_task.side_effect = lambda hass, task, name: jobs.append(
+        asyncio.create_task(task)
+    )
+    sim.c.async_update_listeners.side_effect = sim.auto.queue
+    sim.now = PROMPT
+    await planned(sim, False)
+    assert jobs
+    await asyncio.gather(*jobs)
+    assert sim.auto.status == "skipped" and not sim.writes
+    sim.send.assert_not_awaited()
+
+
+async def test_plan_for_tomorrow_avoids_duplicate_end_of_day_offer(sim):
+    sim.c.planner.conflicts.return_value = True
+    await sim.at(CLOSE - 30 * MINUTE, FINAL)
+    await sim.at(CLOSE)
+    sim.c.planner.conflicts.assert_called_once_with(CAR, MORNING.date())
+    assert sim.actions() == {} and sim.auto.status != "offer"
+    await sim.at(MORNING)
+    assert not sim.writes
+
+
+@pytest.mark.parametrize("refresh_first", [True, False])
+async def test_plan_that_arrived_after_offer_blocks_duplicate_morning_approval(sim, refresh_first):
+    actions = await sim.offer()
+    sim.c.planner.conflicts.return_value = True
+    if refresh_first:
+        await sim.at(CLOSE + MINUTE)
+    await sim.press(actions["tomorrow"])
+    assert sim.actions() == {} and sim.auto.status != "offer"
+    await sim.at(MORNING)
+    assert not sim.writes
+
+
+async def test_unverified_plan_never_turns_on_a_disabled_switch(sim):
+    await sim.auto.disable(OWNER)
+    with pytest.raises(HomeAssistantError):
+        await planned(sim, True, fail=True)
+    await sim.at(PROMPT, SESSION)
+    assert not sim.auto.enabled and sim.saved == {}
+    sim.send.assert_not_awaited()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -86,6 +87,7 @@ class AutoParking:
     def attributes(self) -> dict:
         return {
             "vehicle_suffix": self.state.get("vehicle", "")[-3:],
+            "plan_auto_extend": self.state.get("plan_auto_extend"),
             **{
                 k: self.state.get(k)
                 for k in ("closes_at", "extends_at", "tomorrow_at", "prompt_at", "tomorrow_price", "location")
@@ -102,8 +104,11 @@ class AutoParking:
     def _time(self, key: str) -> datetime:
         return datetime.fromisoformat(self.state[key]).astimezone(ISRAEL)
 
-    def _base(self) -> dict:
-        return {k: self.state[k] for k in ("vehicle", "owner", "phone")}
+    def _base(self, *, keep_plan: bool = False) -> dict:
+        data = {k: self.state[k] for k in ("vehicle", "owner", "phone")}
+        if keep_plan and "plan_key" in self.state:
+            data.update(plan_key=self.state["plan_key"], plan_auto_extend=self.state["plan_auto_extend"])
+        return data
 
     async def load(self) -> None:
         self._store = Store(self.hass, 1, f"cello.renewal.{self.entry.entry_id}", private=True)
@@ -138,12 +143,13 @@ class AutoParking:
     async def _run(self) -> None:
         try:
             async with self._lock:
-                if self._started and self.enabled:
-                    await self.tick()
-        except (CelloError, HomeAssistantError, TimeoutError, OSError, ValueError, KeyError) as exc:
-            _LOGGER.warning("Cello renewal check not completed (%s)", type(exc).__name__)
-            if self.enabled and self.status != "blocked":
-                await self._block("הבדיקה האוטומטית נכשלה. יש לבדוק את מצב החניה מול Cello.")
+                try:
+                    if self._started and self.enabled:
+                        await self.tick()
+                except (CelloError, HomeAssistantError, TimeoutError, OSError, ValueError, KeyError) as exc:
+                    _LOGGER.warning("Cello renewal check not completed (%s)", type(exc).__name__)
+                    if self.enabled and self.status != "blocked":
+                        await self._block("הבדיקה האוטומטית נכשלה. יש לבדוק את מצב החניה מול Cello.")
         finally:
             self._running = False
             self._arm()
@@ -192,6 +198,140 @@ class AutoParking:
             if name and self.hass.services.has_service("notify", service := slugify(f"mobile_app_{name}")):
                 phones[entry.entry_id] = service
         return phones
+
+    def check_plan(self, owner: str, phone: str, vehicle: str, auto_extend: bool) -> None:
+        """Do not move a standing renewal preference to a different owner, phone or car."""
+        if not owner or phone not in self._phones(owner) or type(auto_extend) is not bool:
+            raise ServiceValidationError("יש לבחור טלפון מחובר לחשבון והעדפת הארכה.")
+        if not self.enabled:
+            return
+        if vehicle != self.state["vehicle"]:
+            if auto_extend:
+                raise ServiceValidationError("ההארכה האוטומטית משויכת לרכב אחר.")
+        elif (owner, phone) != (self.state["owner"], self.state["phone"]):
+            raise ServiceValidationError("ההארכה האוטומטית של רכב זה משויכת לחשבון או לטלפון אחר.")
+
+    async def start_planned(
+        self,
+        owner: str,
+        phone: str,
+        params: dict,
+        auto_extend: bool,
+        guard: Callable[[Parking | None], bool],
+    ) -> dict:
+        """Serialize coordinator callbacks with binding an override to a verified session."""
+        async with self._lock:
+            vehicle = params["vehicle"]
+            self.check_plan(owner, phone, vehicle, auto_extend)
+            same = vehicle == self.state.get("vehicle")
+            if not self._started or (same and self.status in ("scheduled", "checking")):
+                raise ServiceValidationError("לא ניתן להפעיל חניה בזמן פעולה אחרת לאותו רכב.")
+            if not self.c.last_update_success or any(p.vehicle == vehicle for p in self.c.data):
+                raise ServiceValidationError("יש לוודא שאין חניה פעילה לרכב.")
+            if same and self.state.get("plan_auto_extend") is True:
+                # The preceding temporary session ended before a queued refresh could clear it.
+                await self._save({})
+                same = False
+            previous = self.state
+            if same:
+                # A crash after POST must not turn an unverified start into a renewal.
+                pending = [params["city_id"], params["zone_id"], _now().isoformat()]
+                await self._save({**previous, "pending_skip": pending})
+            sent = False
+
+            def permitted(before: Parking | None) -> bool:
+                nonlocal sent
+                sent = (
+                    before is None
+                    and self._started
+                    and not (same and self._disabling)
+                    and phone in self._phones(owner)
+                    and guard(before)
+                )
+                return sent
+
+            try:
+                result = await self.c.change("start_parking", params, guard=permitted, user_id=owner)
+            finally:
+                if same and not sent:
+                    await self._save(previous)
+            rows = [p for p in self.c.data if p.vehicle == vehicle]
+            if (
+                not sent
+                or not result.get("verified")
+                or not result.get("app_verified")
+                or len(rows) != 1
+                or rows[0].summary() != result.get("parking")
+            ):
+                raise HomeAssistantError("לא ניתן לאמת את החניה המתוזמנת.")
+            p = rows[0]
+            if same and not auto_extend:
+                await self._skip_planned(p)
+            elif same:
+                await self._save({**self._base(), "status": "monitoring"})
+            elif auto_extend and not self.enabled:
+                self._veto = self._disabling = False
+                await self._save(
+                    {
+                        "vehicle": vehicle,
+                        "owner": owner,
+                        "phone": phone,
+                        "status": "monitoring",
+                        "plan_key": _key(p)[:5],
+                        "plan_auto_extend": True,
+                    }
+                )
+            return result
+
+    async def _skip_planned(self, p: Parking) -> None:
+        # An extension changes the end time but not the parking identity.
+        await self._save(
+            {
+                **self._base(),
+                "status": "skipped",
+                "key": _key(p),
+                "ends": _iso(p.end),
+                "plan_key": _key(p)[:5],
+                "plan_auto_extend": False,
+            }
+        )
+
+    async def _plan_handled(self, p: Parking | None, now: datetime) -> bool:
+        """Scope a plan to one transaction, including after a restart or manual extension."""
+        if pending := self.state.get("pending_skip"):
+            city, zone, at = pending
+            requested = datetime.fromisoformat(at)
+            if p and (p.city_id, p.zone_id) == (city, zone) and abs(p.start - requested) <= GRACE:
+                await self._skip_planned(p)
+                return True
+            if not p and now <= requested + GRACE:
+                return True
+            await self._save({k: v for k, v in self.state.items() if k != "pending_skip"})
+        if "plan_key" not in self.state:
+            return False
+        matched = p and _key(p)[:5] == self.state["plan_key"]
+        if not self.state["plan_auto_extend"]:
+            if matched:
+                await self._skip_planned(p)
+                return True
+            if not p and now < self._time("ends"):
+                return True
+            await self._save({**self._base(), "status": "monitoring"})
+            return False
+        if (
+            self.status == "final"
+            and (not p or matched)
+            and now >= min(self._time("ends"), self._time("closes_at"))
+        ):
+            # A provider may round the actual end down by a few seconds.
+            if now < self._time("closes_at"):
+                return True
+            if now - self._time("closes_at") <= timedelta(minutes=15):
+                await self._notify("Cello · שעות התשלום הסתיימו", "ההארכה האוטומטית לחניה זו הסתיימה.")
+        elif matched and p.end > now:
+            return False
+        await self._save({})
+        return True
 
     async def enable(self, user_id: str) -> None:
         async with self._lock:
@@ -293,7 +433,7 @@ class AutoParking:
                 await self._save({**self.state, "status": "skipped", "nonce": None, "extends_at": None})
                 await self._notify(
                     "Cello · ההארכה בוטלה",
-                    "החניה הקיימת תישאר בתוקף עד שעת הסיום. ההארכה האוטומטית תמשיך בחניות הבאות.",
+                    "החניה הקיימת תישאר בתוקף עד שעת הסיום.",
                 )
             elif choice == "yes" and self.status == "asking" and _now() < self._time("extends_at"):
                 await self._save({**self.state, "status": "approved"})
@@ -303,6 +443,8 @@ class AutoParking:
                     {"skip": "לא להאריך"},
                 )
             elif choice == "tomorrow" and self.status == "offer" and _now() < self._time("tomorrow_at"):
+                if await self._tomorrow_covered():
+                    raise ServiceValidationError("כבר קיים תזמון למחר לרכב זה. ניתן לערוך אותו בלוח החניה.")
                 await self._save({**self.state, "status": "scheduled", "nonce": uuid4().hex})
                 await self._notify(
                     "Cello · הפעלה מתוזמנת",
@@ -336,8 +478,12 @@ class AutoParking:
                 await self._block("נמצאו מספר חניות פעילות לאותו רכב. יש לבדוק ב־Cello.")
             return
         p = rows[0] if rows else None
+        if await self._plan_handled(p, now):
+            return
         if self.status in NEXT:
             if not p or (_key(p) == self.state["key"] and now >= self._time("closes_at")):
+                if self.status == "offer" and await self._tomorrow_covered():
+                    return
                 await self._tomorrow(now)
                 return
             await self._save({**self._base(), "status": "monitoring"})
@@ -404,7 +550,7 @@ class AutoParking:
         final = win.final or (win.closes and win.closes <= p.end + timedelta(seconds=59))
         await self._save(
             {
-                **self._base(),
+                **self._base(keep_plan=True),
                 "status": "monitoring",
                 "nonce": uuid4().hex,
                 "key": _key(p),
@@ -422,6 +568,17 @@ class AutoParking:
             }
         )
 
+    async def _tomorrow_covered(self) -> bool:
+        """An explicit plan supersedes a pending offer, including a newly added weekly plan."""
+        if not self.c.planner.conflicts(self.state["vehicle"], self._time("tomorrow_at").date()):
+            return False
+        await self._save({**self.state, "status": "skipped", "nonce": None, "tomorrow_at": None})
+        await self._notify(
+            "Cello · שעות התשלום הסתיימו",
+            "כבר קיים תזמון לרכב זה ביום הבא. ניתן לבדוק אותו בלוח החניה.",
+        )
+        return True
+
     async def _end_day(self, now: datetime) -> None:
         if now - self._time("closes_at") > timedelta(minutes=15):
             await self._save({**self._base(), "status": "monitoring"})
@@ -432,6 +589,8 @@ class AutoParking:
                 "Cello · שעות התשלום הסתיימו",
                 "לא נמצא מועד תשלום ודאי למחר. לא נקבעה הפעלה חדשה. יש לבדוק את השילוט.",
             )
+            return
+        if await self._tomorrow_covered():
             return
         t = self._time("tomorrow_at")
         await self._save({**self.state, "status": "offer", "nonce": uuid4().hex})
@@ -481,6 +640,7 @@ class AutoParking:
             if p is None:
                 return (
                     before is None
+                    and not self.c.planner.conflicts(car, self._time("tomorrow_at").date())
                     and self._time("tomorrow_at") <= now < self._time("tomorrow_at") + GRACE
                     and valid_start(
                         now, city, zone, s["tomorrow_id"], s["tomorrow_price"], rates, excluded_dates=excluded
@@ -523,5 +683,5 @@ class AutoParking:
                 "בדקו ב־Cello. לא נשלחה בקשה חוזרת."
             )
             return
-        await self._save({**self._base(), "status": "monitoring"})
+        await self._save({**self._base(keep_plan=True), "status": "monitoring"})
         self._dismiss()

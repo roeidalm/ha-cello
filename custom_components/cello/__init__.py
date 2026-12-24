@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import Platform
@@ -16,6 +18,7 @@ from .api import AuthError, CelloClient, CelloError
 from .catalog import CatalogError, fetch_catalog
 from .const import DOMAIN
 from .coordinator import CelloCoordinator, CelloEntry
+from .planning_services import SCHEMAS, handle_plan
 
 PLATFORMS = [
     Platform.SENSOR,
@@ -35,6 +38,16 @@ ACCEPT = {vol.Optional("accept_confirmation"): bool}
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register actions once, even if several accounts are loaded."""
+
+    # Only register the element. It has no styles or requests outside the parking view.
+    if "frontend" in hass.config.components:
+        from homeassistant.components.frontend import add_extra_js_url
+        from homeassistant.components.http import StaticPathConfig
+
+        url = "/cello-static/cello-card.js"
+        path = Path(__file__).with_name("cello-card.js")
+        await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), False)])
+        add_extra_js_url(hass, f"{url}?v=0.3.0")
 
     def coordinator(call: ServiceCall) -> CelloCoordinator:
         entries = [
@@ -60,6 +73,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 raise ServiceValidationError("Unknown public tariff city")
             return {"zones": catalog[data["city"]]}
         runtime = coordinator(call)
+        if call.service in SCHEMAS:
+            return await handle_plan(runtime, call)
         if call.service == "get_locations":
             if "city_id" not in data:
                 return {"cities": [{"city_id": i, "name": c} for i, (c, _) in runtime.locations.items()]}
@@ -97,6 +112,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         return await runtime.change(call.service, dict(data), user_id=user_id)
 
     for name, schema in {
+        **{name: {**ACCOUNT, **schema} for name, schema in SCHEMAS.items()},
         "start_parking": {**MUTATION, **LOCATION, **ACCEPT},
         "request_stop": {**MUTATION, **SESSION},
         "extend_parking": {**MUTATION, **SESSION, **ACCEPT},
@@ -111,7 +127,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             handle,
             schema=vol.Schema(schema),
             supports_response=SupportsResponse.ONLY
-            if name.startswith(("get_", "public_"))
+            if name in SCHEMAS or name.startswith(("get_", "public_"))
             else SupportsResponse.OPTIONAL,
         )
     return True
@@ -122,9 +138,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
     runtime = entry.runtime_data = CelloCoordinator(hass, entry, client)
     entry.async_on_unload(runtime.dismiss)
     await runtime.auto.load()
+    await runtime.planner.load()
     await runtime.async_config_entry_first_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     runtime.auto.setup()
+    runtime.planner.setup()
     runtime.async_update_listeners()
     entry.async_on_unload(entry.add_update_listener(options_changed))
     return True
@@ -144,3 +162,4 @@ async def async_unload_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
 async def async_remove_entry(hass: HomeAssistant, entry: CelloEntry) -> None:
     """Remove the vehicle preference and any one-time permissions with the account."""
     await Store(hass, 1, f"cello.renewal.{entry.entry_id}", private=True).async_remove()
+    await Store(hass, 1, f"cello.planner.{entry.entry_id}", private=True).async_remove()

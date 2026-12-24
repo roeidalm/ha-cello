@@ -22,6 +22,7 @@ from .automatic import AutoParking
 from .const import DEFAULT_WARNING, DOMAIN, POLL_SECONDS
 from .history import DailyStats
 from .hours import window
+from .planner import Planner
 
 _LOGGER = logging.getLogger(__name__)
 type CelloEntry = ConfigEntry[CelloCoordinator]
@@ -71,6 +72,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self.client = client
         self.stats = DailyStats()
         self.auto = AutoParking(self)
+        self.planner = Planner(self)
         self.vehicles: list[str] = []
         self.locations: Locations = {}
         self.vehicle: str | None = None

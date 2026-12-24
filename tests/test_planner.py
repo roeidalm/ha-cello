@@ -1,0 +1,430 @@
+"""Drive the real scheduling, auto preference and coordinator paths with a synthetic client."""
+
+import asyncio
+from copy import deepcopy
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+
+from custom_components.cello import automatic, coordinator, planner
+from custom_components.cello.api import ISRAEL, CelloClient, CelloError, Parking
+
+USER = "owner"
+CAR = "00000001"
+NOW = datetime(2030, 2, 7, 12, tzinfo=ISRAEL)  # Thursday
+START = NOW.replace(hour=14, minute=15)
+LEAD = timedelta(minutes=15)
+SESSION = Parking(88, CAR, 7, 5, "מרכז", START, START + 8 * LEAD, START, 12, 13)
+WEEK = {
+    "CityID": 7,
+    "ZoneID": 5,
+    "CategoryTypeID": 4,
+    "TypeID": 1,
+    "ID": 13,
+    "DaysOfWeek": 31,
+    "BeginAt": "08:00",
+    "EndAt": "18:00",
+    "HourPrice": 6,
+    "ParkingMaxTime": 180,
+}
+FRIDAY = {**WEEK, "ID": 14, "DaysOfWeek": 32, "BeginAt": "09:00", "EndAt": "15:00", "HourPrice": 4}
+FORM = dict(
+    vehicle=CAR,
+    city_id=7,
+    zone_id=5,
+    date="2030-02-07",
+    time="14:15",
+    weekdays=[],
+    reminder_minutes=15,
+    auto_extend=False,
+)
+
+
+class Simulation:
+    def __init__(self, patch):
+        self.now = NOW
+        self.saved = {}
+        self.writes = []
+        self.timer = Mock()
+        self.store = Mock(
+            async_save=AsyncMock(side_effect=self.save),
+            async_load=AsyncMock(side_effect=lambda: deepcopy(self.saved)),
+        )
+        patch.setattr(planner, "Store", Mock(return_value=self.store))
+        patch.setattr(planner, "async_at_started", Mock())
+        patch.setattr(planner, "async_track_point_in_utc_time", self.timer)
+        patch.setattr(planner, "persistent_notification", Mock())
+        patch.setattr(planner, "_now", lambda: self.now)
+        patch.setattr(automatic, "async_track_point_in_utc_time", Mock())
+        patch.setattr(automatic, "_now", lambda: self.now)
+        self.client = Mock(spec=CelloClient)
+        self.client.vehicles.return_value = [CAR]
+        self.client.locations.return_value = {7: ("עיר", {5: "מרכז"})}
+        self.client.tariffs.return_value = [WEEK, FRIDAY]
+        self.client.active.return_value = []
+        self.client.app_active.return_value = []
+        self.client.change.side_effect = self.change
+        self.phone = SimpleNamespace(
+            entry_id="app", disabled_by=None, data={"user_id": USER, "device_name": "Synthetic"}
+        )
+        self.c = coordinator.CelloCoordinator(Mock(), Mock(entry_id="mock", options={}), self.client)
+        self.c.hass.auth.async_get_user = AsyncMock(
+            return_value=SimpleNamespace(is_active=True, is_admin=True)
+        )
+        self.c.data = []
+        self.c.vehicles, self.c.locations = [CAR], deepcopy(self.client.locations.return_value)
+        self.c.vehicle = None  # No prior session or selected destination.
+        self.c.hass.config_entries.async_entries.return_value = [self.phone]
+        self.c.hass.services.has_service.return_value = True
+        self.send = self.c.hass.services.async_call = AsyncMock()
+        self.c.async_refresh = AsyncMock()
+        self.c.stats.update = AsyncMock()
+        self.c.auto._store = AsyncMock()
+        self.c.auto._started = True
+        self.c.auto._calendar = AsyncMock(return_value=frozenset())
+
+    def save(self, state):
+        self.saved = deepcopy(state)
+
+    async def change(self, action, vehicle, city, zone, parking, code):
+        assert (action, vehicle, city, zone, parking, code) == ("start_parking", CAR, 7, 5, None, None)
+        assert any(p.get("claimed") for p in self.saved.values())
+        self.writes.append(self.now)
+        self.client.active.return_value = [SESSION]
+        self.client.app_active.return_value = [SESSION]
+
+    async def boot(self):
+        self.c.planner.close()
+        self.engine = self.c.planner = planner.Planner(self.c)
+        await self.engine.load()
+        self.engine.setup()
+        self.engine._start(self.c.hass)
+
+    async def preview(self, **fields):
+        return await self.engine.preview(USER, {**FORM, **fields})
+
+    async def schedule(self, **fields):
+        p = await self.preview(**fields)
+        result = await self.engine.save(USER, {"preview_id": p["preview_id"], "confirm": True})
+        return next(v for v in result["plans"] if v["next_at"] == p["next_at"])
+
+    async def run(self, when):
+        self.now = when
+        await self.engine._wake(when)
+
+    async def press(self, action, owner=USER, parent=None):
+        await self.engine.mobile(
+            SimpleNamespace(data={"action": action}, context=SimpleNamespace(user_id=owner, parent_id=parent))
+        )
+
+
+@pytest.fixture
+async def sim(monkeypatch):
+    s = Simulation(monkeypatch)
+    await s.boot()
+    yield s
+    s.engine.close()
+
+
+@pytest.mark.parametrize("renew", [True, False])
+async def test_scheduled_from_idle_survives_restart_and_verifies_both_sources(sim, renew):
+    p = await sim.schedule(auto_extend=renew)
+    assert p["price"] == 6 and p["next_at"] == START.isoformat()
+    assert p["rates"] == [{"weekday": 4, "price": 6, "opens": "08:00", "closes": "18:00", "max_minutes": 180}]
+    assert "phone" not in p and "owner" not in p and "preview_id" not in p
+    assert sim.timer.call_args.args[-1] == START - LEAD
+    await sim.run(START - LEAD)
+    sim.send.assert_awaited_once()
+    assert sim.send.await_args.args[1] == "mobile_app_synthetic"
+    assert sim.timer.call_args.args[-1] == START
+    sim.client.change.assert_not_awaited()
+    await sim.boot()
+    await asyncio.gather(sim.run(START), sim.run(START))
+    assert sim.writes == [START]
+    assert sim.client.active.await_count == sim.client.app_active.await_count == 2
+    assert sim.c.last_result["status"] == "verified"
+    assert sim.c.auto.enabled == renew and sim.saved == {}
+    assert "הופעלה" in sim.send.await_args.args[2]["title"]
+    await sim.boot()
+    await sim.run(START)
+    sim.client.change.assert_awaited_once()
+
+
+async def test_preview_is_read_only_owner_scoped_one_use_and_expires(sim, monkeypatch):
+    p = await sim.preview()
+    assert await sim.engine.list_plans(USER) == {"plans": []}
+    assert sim.saved == {}
+    sim.client.active.assert_not_awaited()
+    sim.client.change.assert_not_awaited()
+    args = {"confirm": True, "preview_id": p["preview_id"]}
+    for owner, confirm in [("someone", True), (USER, False), (USER, 1), (None, True)]:
+        with pytest.raises(ServiceValidationError):
+            await sim.engine.save(owner, {**args, "confirm": confirm})
+    clock = planner.monotonic()
+    monkeypatch.setattr(planner, "monotonic", lambda: clock + 301)
+    with pytest.raises(ServiceValidationError):
+        await sim.engine.save(USER, args)
+    plan = await sim.schedule()
+    assert await sim.engine.list_plans("someone") == {"plans": []}
+    for owner, change in [("someone", {}), (USER, {"revision": "old"}), (USER, {"confirm": False})]:
+        with pytest.raises(ServiceValidationError):
+            await sim.engine.cancel(owner, {**plan, "confirm": True, **change})
+    assert len(sim.saved) == 1
+
+
+async def test_edit_and_cancel_after_restart_invalidates_stale_mobile_and_form(sim):
+    first = await sim.schedule()
+    await sim.run(START - LEAD)
+    action = sim.send.await_args.args[2]["data"]["actions"][0]["action"]
+    await sim.boot()
+    newer = await sim.schedule(**{**first, "time": "15:15"})
+    assert newer["revision"] != first["revision"] and first["plan_id"] == newer["plan_id"]
+    await sim.press(action)
+    with pytest.raises(ServiceValidationError):
+        await sim.engine.cancel(USER, {**first, "confirm": True})
+    assert (await sim.engine.list_plans(USER))["plans"] == [newer]
+    await sim.boot()
+    assert await sim.engine.cancel(USER, {**newer, "confirm": True}) == {"plans": []}
+    await sim.run(START + timedelta(hours=1))
+    assert not sim.saved
+    sim.client.change.assert_not_awaited()
+
+
+async def test_weekly_sun_first_opening_skip_one_occurrence_and_only_owner(sim):
+    tomorrow = NOW.replace(hour=9) + timedelta(days=1)
+    sun = NOW.replace(hour=8) + timedelta(days=3)
+    p = await sim.schedule(weekdays=[5, 0], time="opening")
+    assert p["next_at"] == tomorrow.isoformat()
+    assert p["price"] == 6 and len(p["rates"]) == 2
+    assert sim.engine.conflicts(CAR, tomorrow.date()) and sim.engine.conflicts(CAR, sun.date())
+    assert not sim.engine.conflicts(CAR, NOW.date())
+    assert not sim.engine.conflicts(CAR, (tomorrow + timedelta(days=1)).date())
+    await sim.run(tomorrow - LEAD)
+    action = sim.send.await_args.args[2]["data"]["actions"][0]["action"]
+    await sim.press(action, "other")
+    await sim.press(action, parent="automation")
+    assert (await sim.engine.list_plans(USER))["plans"] == [p]
+    await sim.press(action)
+    await sim.run(tomorrow)
+    assert not sim.writes
+    await sim.run(sun - LEAD)
+    await sim.press(action)
+    await sim.boot()
+    assert sim.timer.call_args.args[-1] == sun
+    await sim.run(sun)
+    assert sim.writes == [sun]
+    assert sim.timer.call_args.args[-1] == tomorrow + timedelta(days=7) - LEAD
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"date": "2030-02-06"},
+        {"time": "12:03"},
+        {"weekdays": [6]},
+        {"weekdays": [-1]},
+        {"weekdays": [2, 2]},
+        {"weekdays": [True]},
+        {"time": "18:00"},
+        {"time": "14:00:00"},
+        {"vehicle": "absent"},
+        {"city_id": 99},
+        {"zone_id": 7},
+        {"auto_extend": 1},
+        {"reminder_minutes": 4},
+        {"time": "opening"},
+        {"date": "2030-02-09"},
+    ],
+)
+async def test_invalid_unpaid_stale_or_ambiguous_preview_never_arms(sim, bad):
+    with pytest.raises(ServiceValidationError):
+        await sim.preview(**bad)
+    assert not sim.saved
+    sim.client.change.assert_not_awaited()
+
+
+async def test_skip_holidays_and_conflicting_schedules(sim):
+    tomorrow = NOW.replace(hour=9) + timedelta(days=1)
+    sim.c.auto._calendar.return_value = {tomorrow.date()}
+    with pytest.raises(ServiceValidationError):
+        await sim.preview(time="opening", date=tomorrow.date().isoformat())
+    weekly = await sim.schedule(weekdays=[5], time="opening")
+    assert weekly["next_at"] == (tomorrow + timedelta(days=7)).isoformat()
+    with pytest.raises(ServiceValidationError):
+        await sim.preview(weekdays=[4, 5], time="09:00")
+    with pytest.raises(ServiceValidationError):
+        await sim.preview(date=(tomorrow + timedelta(days=7)).date().isoformat(), time="09:00")
+    assert len(sim.saved) == 1
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "reminder",
+        "missed",
+        "late",
+        "interrupted",
+        "phone",
+        "active",
+        "price",
+        "hours",
+        "maximum",
+        "holiday",
+        "vehicle",
+        "location",
+        "api",
+        "app",
+        "stop",
+        "offline",
+        "late_reminder",
+    ],
+)
+async def test_preflight_and_failure_skip_without_posting(sim, problem):
+    await sim.schedule()
+    if problem == "reminder":
+        sim.send.side_effect = HomeAssistantError("not sent")
+    if problem != "missed":
+        await sim.run(START - LEAD if problem != "late_reminder" else START - timedelta(seconds=30))
+    if problem == "phone":
+        sim.phone.disabled_by = "user"
+    elif problem == "active":
+        sim.c.data = [SESSION]
+    elif problem in ("price", "hours", "maximum"):
+        changes = {"price": {"HourPrice": 8}, "hours": {"EndAt": "17:00"}, "maximum": {"ParkingMaxTime": 200}}
+        sim.client.tariffs.return_value = [{**WEEK, **changes[problem]}]
+    elif problem == "holiday":
+        sim.c.auto._calendar.return_value = {START.date()}
+    elif problem == "vehicle":
+        sim.client.vehicles.return_value = []
+    elif problem == "location":
+        sim.client.locations.return_value = {7: ("עיר", {5: "אזור אחר"})}
+    elif problem == "api":
+        sim.client.active.side_effect = CelloError("offline")
+    elif problem == "app":
+        sim.client.app_active.return_value = [SESSION]
+    elif problem == "stop":
+        sim.c.stop_request = object()
+    elif problem == "offline":
+        sim.c.last_update_success = False
+    elif problem == "interrupted":
+        next(iter(sim.saved.values()))["claimed"] = True
+        await sim.boot()
+    await sim.run(START + (planner.GRACE if problem == "late" else timedelta()))
+    assert not sim.saved
+    sim.client.change.assert_not_awaited()
+
+
+async def test_uncertain_result_no_retry_after_reboot(sim):
+    await sim.schedule(reminder_minutes=0)
+    sim.client.change.side_effect = CelloError("timeout")
+    await sim.run(START)
+    assert sim.c.last_result["status"] == "unverified"
+    assert "נדרשת בדיקה" in sim.send.await_args.args[2]["title"]
+    await sim.boot()
+    await sim.run(START)
+    sim.client.change.assert_awaited_once()
+
+
+async def test_failed_durable_claim_never_starts(sim):
+    await sim.schedule(reminder_minutes=0)
+    sim.store.async_save.side_effect = OSError("disk unavailable")
+    await sim.run(START)
+    assert not sim.engine._started
+    sim.client.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("method", ["phone", "dashboard"])
+async def test_veto_while_waiting_for_last_app_check(sim, method):
+    p = await sim.schedule()
+    await sim.run(START - LEAD)
+    action = sim.send.await_args.args[2]["data"]["actions"][0]["action"]
+    reached, resume = asyncio.Event(), asyncio.Event()
+
+    async def wait():
+        reached.set()
+        await resume.wait()
+        return []
+
+    sim.client.app_active.side_effect = wait
+    async with asyncio.timeout(3):
+        run = asyncio.create_task(sim.run(START))
+        await reached.wait()
+        cancel = asyncio.create_task(
+            sim.press(action) if method == "phone" else sim.engine.cancel(USER, {**p, "confirm": True})
+        )
+        await asyncio.sleep(0)
+        resume.set()
+        await asyncio.gather(cancel, run)
+    sim.client.change.assert_not_awaited()
+    assert not sim.saved
+
+
+@pytest.mark.parametrize(
+    ("day", "invalid", "clock"),
+    [("2030-03-29", "02:15", "03:15"), ("2030-10-27", "01:45", "02:15")],
+)
+async def test_elapsed_reminder_interval_across_dst(sim, day, invalid, clock):
+    sim.client.tariffs.return_value = [{**WEEK, "BeginAt": "00:00", "DaysOfWeek": 127}]
+    with pytest.raises(ServiceValidationError):
+        await sim.preview(date=day, time=invalid)
+    p = await sim.schedule(date=day, time=clock, reminder_minutes=30)
+    expected = datetime.fromisoformat(p["next_at"])
+    reminder = sim.timer.call_args.args[-1]
+    assert expected.timestamp() - reminder.timestamp() == 1800
+    await sim.run(reminder.astimezone(ISRAEL))
+    assert sim.timer.call_args.args[-1].timestamp() == expected.timestamp()
+    sim.send.assert_awaited_once()
+    sim.client.change.assert_not_awaited()
+
+
+async def test_preview_response_isolated_from_authorized_days_and_prices(sim):
+    p = await sim.preview(weekdays=[0, 4])
+    p["weekdays"].append(1)
+    p["rates"][0]["price"] = 100
+    args = {"preview_id": p["preview_id"], "confirm": True}
+    (first,) = (await sim.engine.save(USER, args))["plans"]
+    assert first["weekdays"] == [0, 4]
+    assert first["rates"][0]["price"] == 6
+    with pytest.raises(ServiceValidationError):
+        await sim.engine.save(USER, args)
+
+
+async def test_cancel_replaces_the_delivered_reminder_and_never_stops(sim):
+    sim.c.data = [SESSION]  # Authorization does not depend on direction or presence of a live session.
+    p = await sim.schedule()
+    await sim.run(START - LEAD)
+    reminder = sim.send.await_args.args[2]["data"]
+    assert reminder["actions"]
+    await sim.engine.cancel(USER, {**p, "confirm": True})
+    replacement = sim.send.await_args.args[2]["data"]
+    assert reminder["tag"] == replacement["tag"] and "actions" not in replacement
+    await sim.run(START)
+    sim.client.change.assert_not_awaited()
+
+
+async def test_confirmed_tomorrow_cannot_be_double_scheduled(sim):
+    tomorrow = NOW.replace(hour=9) + timedelta(days=1)
+    sim.c.auto.state = {
+        "status": "scheduled",
+        "owner": USER,
+        "vehicle": CAR,
+        "phone": "app",
+        "tomorrow_at": tomorrow.isoformat(),
+    }
+    with pytest.raises(ServiceValidationError):
+        await sim.preview(date=tomorrow.date().isoformat(), time="opening")
+    with pytest.raises(ServiceValidationError):
+        await sim.preview(weekdays=[5, 4])
+    sim.client.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("active,admin", [(False, True), (True, False)])
+async def test_permission_removed_after_approval(sim, active, admin):
+    await sim.schedule(reminder_minutes=0)
+    sim.c.hass.auth.async_get_user.return_value = SimpleNamespace(is_active=active, is_admin=admin)
+    await sim.run(START)
+    sim.client.change.assert_not_awaited()
+    assert not sim.saved

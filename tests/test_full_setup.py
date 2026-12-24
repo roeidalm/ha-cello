@@ -1,6 +1,6 @@
 """Load the packaged platforms and drive the actual HA service registry offline."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -8,6 +8,7 @@ import pytest
 import voluptuous as vol
 import yaml
 from homeassistant import loader
+from homeassistant.auth.const import GROUP_ID_ADMIN
 from homeassistant.bootstrap import async_from_config_dict
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context, HomeAssistant
@@ -143,7 +144,7 @@ async def test_setup_and_services(tmp_path):
             await action("start_parking", confirm=True)
         client.change.assert_not_awaited()
         assert not hass.services.has_service("cello", "stop_parking")
-        user = await hass.auth.async_create_user("Synthetic test")
+        user = await hass.auth.async_create_user("Synthetic test", group_ids=[GROUP_ID_ADMIN])
         owner = Context(user_id=user.id)
 
         async def toggle(service):
@@ -178,6 +179,15 @@ async def test_setup_and_services(tmp_path):
             assert state("switch.cello_auto_extend") == "on"
             await toggle("turn_off")
             client.change.assert_not_awaited()
+
+        await hass.async_start()
+        client.active.return_value = []
+        assert (await action("get_parking"))["sessions"] == []
+        assert state("binary_sensor.cello_parking_active") == "off"
+        await _check_planner(hass, entry, client, owner, action)
+        client.change.assert_not_awaited()
+        client.active.return_value = [PARKED]
+        assert (await action("get_parking"))["sessions"] == [PARKED.summary()]
 
         async def press(which, context):
             await hass.services.async_call(
@@ -275,6 +285,74 @@ async def test_setup_and_services(tmp_path):
             await action("get_parking")
     finally:
         await hass.async_stop(force=True)
+
+
+async def _check_planner(hass, entry, client, owner, action):
+    """Exercise the registered actions, real HA Store and reload without a parking session."""
+    other = Context(user_id=(await hass.auth.async_create_user("Second synthetic user")).id)
+    child = Context(user_id=owner.user_id, parent_id=owner.id)
+    today = datetime.now(ISRAEL).date()
+    sunday = today + timedelta(days=7 - today.isoweekday() % 7)
+    start = datetime.combine(sunday, time(9, 30), ISRAEL)
+    fields = {
+        "vehicle": VEHICLE,
+        "city_id": 4,
+        "zone_id": 2,
+        "date": sunday.isoformat(),
+        "time": "09:30",
+        "weekdays": [],
+        "reminder_minutes": 15,
+        "auto_extend": False,
+    }
+    with (
+        patch("custom_components.cello.CelloClient", return_value=client),
+        patch(
+            "custom_components.cello.automatic.AutoParking._phones", return_value={"demo": "mobile_app_test"}
+        ),
+        patch("custom_components.cello.automatic.AutoParking._calendar", return_value=frozenset()),
+    ):
+        with pytest.raises(ServiceValidationError):
+            await action("list_plans")
+        with pytest.raises(ServiceValidationError):
+            await action("preview_plan", context=child, **fields)
+        with pytest.raises(ServiceValidationError):
+            await action("preview_plan", context=other, **fields)
+        single = await action("preview_plan", context=owner, **fields)
+        assert single["next_at"] == start.isoformat()
+        assert single["price"] == 7 and single["weekdays"] == []
+        assert (await action("list_plans", context=owner))["plans"] == []
+        consent = {"preview_id": single["preview_id"], "confirm": True}
+        for unauthorized in (other, child):
+            with pytest.raises(ServiceValidationError):
+                await action("save_plan", context=unauthorized, **consent)
+        with pytest.raises(vol.Invalid):
+            await action("save_plan", context=owner, preview_id=single["preview_id"], confirm=False)
+        [saved] = (await action("save_plan", context=owner, **consent))["plans"]
+        assert saved["next_at"] == start.isoformat()
+        assert (await action("list_plans", context=other))["plans"] == []
+        with pytest.raises(ServiceValidationError):
+            await action("save_plan", context=owner, **consent)
+        original = {"plan_id": saved["plan_id"], "revision": saved["revision"]}
+        weekly = {**fields, **original, "weekdays": [0, 2, 4], "time": "opening", "auto_extend": True}
+        preview = await action("preview_plan", context=owner, **weekly)
+        assert [r["weekday"] for r in preview["rates"]] == [0, 2, 4]
+        assert preview["next_at"] == start.replace(hour=8, minute=0).isoformat()
+        edited = await action("save_plan", context=owner, preview_id=preview["preview_id"], confirm=True)
+        [current] = edited["plans"]
+        assert current["plan_id"] == saved["plan_id"] and current["revision"] != saved["revision"]
+        assert current["weekdays"] == [0, 2, 4] and current["auto_extend"] is True
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert await action("list_plans", context=owner) == edited
+        assert entry.runtime_data.planner._timer is not None
+        with pytest.raises(ServiceValidationError):
+            await action("cancel_plan", context=owner, confirm=True, **original)
+        cancel = {"plan_id": current["plan_id"], "revision": current["revision"], "confirm": True}
+        with pytest.raises(ServiceValidationError):
+            await action("cancel_plan", context=other, **cancel)
+        assert (await action("cancel_plan", context=owner, **cancel))["plans"] == []
+        assert entry.runtime_data.planner._timer is None
+        assert (await action("list_plans", context=owner))["plans"] == []
 
 
 def test_service_metadata_and_translation_parity():

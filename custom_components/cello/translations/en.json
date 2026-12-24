@@ -301,6 +301,94 @@
           "description": "Prepare the request only. A separate approval is required."
         }
       }
+    },
+    "list_plans": {
+      "name": "My schedules",
+      "description": "List your personal parking schedules.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        }
+      }
+    },
+    "preview_plan": {
+      "name": "Preview schedule",
+      "description": "Check dates and rates without saving or starting parking.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "vehicle": {
+          "name": "Vehicle",
+          "description": "Plate as listed in Cello. Defaults to the selected vehicle."
+        },
+        "city_id": {
+          "name": "City ID",
+          "description": "Use get_locations to find the numeric city ID."
+        },
+        "zone_id": {
+          "name": "Zone ID",
+          "description": "Use a zone ID from get_locations for this city, not the street sign code."
+        },
+        "date": {
+          "name": "Start date in Israel"
+        },
+        "time": {
+          "name": "Local HH:MM or opening"
+        },
+        "weekdays": {
+          "name": "Weekly days, Sunday 0 to Saturday 6. Empty list for once."
+        },
+        "reminder_minutes": {
+          "name": "Minutes before start (0, 5, 10, 15, 30 or 60)"
+        },
+        "auto_extend": {
+          "name": "Auto-extend the scheduled session"
+        },
+        "plan_id": {
+          "name": "Schedule ID"
+        },
+        "revision": {
+          "name": "Current revision"
+        }
+      }
+    },
+    "save_plan": {
+      "name": "Approve paid parking schedule",
+      "description": "Create or edit a paid schedule from a reviewed preview.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "preview_id": {
+          "name": "Preview ID"
+        },
+        "confirm": {
+          "name": "Confirm this action"
+        }
+      }
+    },
+    "cancel_plan": {
+      "name": "Cancel schedule",
+      "description": "Cancel future starts while keeping any active session.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "plan_id": {
+          "name": "Schedule ID"
+        },
+        "revision": {
+          "name": "Current revision"
+        },
+        "confirm": {
+          "name": "Confirm this action"
+        }
+      }
     }
   }
 }
