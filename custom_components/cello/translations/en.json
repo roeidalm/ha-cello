@@ -454,6 +454,147 @@
           "name": "Detection type"
         }
       }
+    },
+    "get_journal": {
+      "name": "Parking activity",
+      "description": "View recent actions, verification outcomes and connectivity.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        }
+      }
+    },
+    "history_report": {
+      "name": "Street parking history",
+      "description": "View settled street charges for up to 93 days, by closing date.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "start": {
+          "name": "From date"
+        },
+        "end": {
+          "name": "Through date"
+        }
+      }
+    },
+    "preferences": {
+      "name": "Parking preferences",
+      "description": "View saved places and limits for this vehicle.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        }
+      }
+    },
+    "save_favorite": {
+      "name": "Save a favorite",
+      "description": "Save a city and zone for this account.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "city_id": {
+          "name": "City ID"
+        },
+        "zone_id": {
+          "name": "Zone ID"
+        }
+      }
+    },
+    "remove_favorite": {
+      "name": "Remove a favorite",
+      "description": "Remove a saved location without changing parking.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "city_id": {
+          "name": "City ID"
+        },
+        "zone_id": {
+          "name": "Zone ID"
+        }
+      }
+    },
+    "set_limits": {
+      "name": "Change spending limits",
+      "description": "Apply limits to street parking starts and extensions through Home Assistant.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "daily": {
+          "name": "Daily limit in ILS (0 disables)"
+        },
+        "monthly": {
+          "name": "Monthly limit in ILS (0 disables)"
+        },
+        "confirm": {
+          "name": "Confirm the change"
+        }
+      }
+    },
+    "account_report": {
+      "name": "Cello services",
+      "description": "View monthly lot and toll charges and annual invoice availability.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "month": {
+          "name": "Month (YYYY-MM)"
+        }
+      }
+    },
+    "download_document": {
+      "name": "Download a PDF",
+      "description": "Prepare a private account report or invoice for download.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "kind": {
+          "name": "Document type"
+        },
+        "month": {
+          "name": "Month (YYYY-MM)"
+        },
+        "index": {
+          "name": "Invoice reference returned by the report"
+        }
+      }
+    },
+    "search_lots": {
+      "name": "Find parking lots",
+      "description": "Find parking lots by name or address without requesting payment.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "query": {
+          "name": "Name or address, 2 to 64 characters"
+        }
+      }
     }
   }
 }

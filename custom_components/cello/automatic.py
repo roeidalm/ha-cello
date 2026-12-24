@@ -20,6 +20,7 @@ from homeassistant.util import slugify
 
 from .api import ISRAEL, CelloError, Parking
 from .hours import Window, valid_start, window
+from .preferences import SpendingBlocked
 
 if TYPE_CHECKING:
     from .coordinator import CelloCoordinator
@@ -347,6 +348,7 @@ class AutoParking:
             await self._save(
                 {"vehicle": car, "owner": user_id, "phone": next(iter(phones)), "status": "monitoring"}
             )
+            self.c.journal.record("auto_enabled")
         self.queue()
 
     async def disable(self, user_id: str) -> None:
@@ -356,6 +358,7 @@ class AutoParking:
         self._disabling = True
         async with self._lock:
             await self._save({})
+            self.c.journal.record("auto_disabled")
             self._dismiss()
 
     def _check_owner(self, user_id: str | None) -> None:
@@ -390,6 +393,7 @@ class AutoParking:
         await self._save(
             {**self.state, "status": "blocked", "nonce": None, "extends_at": None, "tomorrow_at": None}
         )
+        self.c.journal.record("auto_blocked")
         await self._notify("Cello · נדרשת בדיקה", reason)
 
     async def mobile(self, event) -> None:
@@ -431,12 +435,14 @@ class AutoParking:
                 raise ServiceValidationError("Parking has changed")
             if choice == "skip" and self.can_skip and _now() < self._time("ends"):
                 await self._save({**self.state, "status": "skipped", "nonce": None, "extends_at": None})
+                self.c.journal.record("auto_skipped")
                 await self._notify(
                     "Cello · ההארכה בוטלה",
                     "החניה הקיימת תישאר בתוקף עד שעת הסיום.",
                 )
             elif choice == "yes" and self.status == "asking" and _now() < self._time("extends_at"):
                 await self._save({**self.state, "status": "approved"})
+                self.c.journal.record("auto_approved")
                 await self._notify(
                     "Cello · ההארכה אושרה",
                     f"בקשת הארכה תישלח בשעה {self._time('extends_at'):%H:%M} אם החניה עדיין פעילה.",
@@ -446,6 +452,7 @@ class AutoParking:
                 if await self._tomorrow_covered():
                     raise ServiceValidationError("כבר קיים תזמון למחר לרכב זה. ניתן לערוך אותו בלוח החניה.")
                 await self._save({**self.state, "status": "scheduled", "nonce": uuid4().hex})
+                self.c.journal.record("auto_scheduled")
                 await self._notify(
                     "Cello · הפעלה מתוזמנת",
                     f"הפעלה בתשלום לאותו רכב ואזור מתוכננת ל־{self._time('tomorrow_at'):%d.%m בשעה %H:%M}. "
@@ -454,6 +461,7 @@ class AutoParking:
                 )
             elif choice == "cancel" and self.status in NEXT:
                 await self._save({**self._base(), "status": "monitoring"})
+                self.c.journal.record("auto_cancelled")
                 await self._notify("Cello · התזמון בוטל", "לא תופעל חניה חדשה בבוקר.")
             else:
                 raise ServiceValidationError("This parking decision is no longer available")
@@ -524,6 +532,7 @@ class AutoParking:
         if self.status == "monitoring" and now >= self._time("prompt_at"):
             if self.state.get("closes_at") and self._time("closes_at") <= p.end + timedelta(seconds=59):
                 await self._save({**self.state, "status": "final"})
+                self.c.journal.record("auto_final")
                 await self._notify(
                     "Cello · סוף שעות התשלום מתקרב",
                     f"שעות התשלום מסתיימות ב־{self._time('closes_at'):%H:%M}. "
@@ -543,6 +552,7 @@ class AutoParking:
                 await self._block("שליחת השאלה לטלפון נכשלה. לא תתבצע הארכה אוטומטית.")
                 return
             await self._save({**self.state, "status": "asking"})
+            self.c.journal.record("auto_asking")
         if self.status in PENDING and now >= self._time("extends_at"):
             await self._execute(p)
 
@@ -573,6 +583,7 @@ class AutoParking:
         if not self.c.planner.conflicts(self.state["vehicle"], self._time("tomorrow_at").date()):
             return False
         await self._save({**self.state, "status": "skipped", "nonce": None, "tomorrow_at": None})
+        self.c.journal.record("auto_covered")
         await self._notify(
             "Cello · שעות התשלום הסתיימו",
             "כבר קיים תזמון לרכב זה ביום הבא. ניתן לבדוק אותו בלוח החניה.",
@@ -594,6 +605,7 @@ class AutoParking:
             return
         t = self._time("tomorrow_at")
         await self._save({**self.state, "status": "offer", "nonce": uuid4().hex})
+        self.c.journal.record("auto_offer")
         await self._notify(
             "Cello · שעות התשלום הסתיימו",
             f"הרכב עדיין חונה באותו מקום? לתזמן הפעלה בתשלום למחר ב־{t:%H:%M} "
@@ -607,6 +619,7 @@ class AutoParking:
             return
         if self.status == "offer":
             await self._save({**self._base(), "status": "monitoring"})
+            self.c.journal.record("auto_unanswered")
             await self._notify(
                 "Cello · לא הופעלה חניה",
                 "לא התקבל אישור להפעלה מחדש. אם הרכב עדיין חונה יש לבדוק את מצב החניה.",
@@ -661,6 +674,8 @@ class AutoParking:
         if not permitted(p):
             await self._block("פרטי החניה, זמני התשלום או האישור אינם תואמים. יש לבדוק את החניה ב־Cello.")
             return
+        if p and self.status == "asking":
+            self.c.journal.record("auto_default")
         await self._save({**s, "status": "checking"})
         action = "extend_parking" if p else "start_parking"
         params = {"vehicle": car, "confirm": True}
@@ -672,6 +687,9 @@ class AutoParking:
             result = await self.c.change(action, params, guard=permitted, user_id=s["owner"])
             if not result.get("app_verified"):
                 raise HomeAssistantError("Unverified operation")
+        except SpendingBlocked as err:
+            await self._block(str(err))
+            return
         except (CelloError, HomeAssistantError, TimeoutError):
             if self.c.offer_active:
                 await self._block(

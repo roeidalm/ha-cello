@@ -582,3 +582,15 @@ async def test_availability_without_an_opening_returns_unknown_and_does_not_clai
     assert info["status"] == "unknown" and info["next_at"] is None
     assert not info["covered"] and info["existing"] is None
     sim.client.change.assert_not_awaited()
+
+
+async def test_limits_prevent_due_plan_and_notify_owner_of_reason(sim):
+    await sim.schedule()
+    await sim.run(START - LEAD)
+    sim.c.preferences.enforce = AsyncMock(side_effect=CelloError("מגבלה יומית"))
+    await sim.run(START)
+    assert not sim.writes and not sim.saved
+    assert "מגבלה יומית" in sim.send.await_args.args[2]["message"]
+    assert sim.c.journal._rows[0][1] == "plan_blocked"
+    await sim.run(START + LEAD)
+    assert not sim.writes

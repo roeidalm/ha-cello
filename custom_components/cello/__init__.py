@@ -18,6 +18,7 @@ from .api import AuthError, CelloClient, CelloError
 from .catalog import CatalogError, fetch_catalog
 from .const import DOMAIN
 from .coordinator import CelloCoordinator, CelloEntry
+from .dashboard_services import DASHBOARD_SERVICES, handle_dashboard
 from .planning_services import SCHEMAS, handle_plan
 
 PLATFORMS = [
@@ -51,7 +52,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         url = "/cello-static/cello-card.js"
         path = Path(__file__).with_name("cello-card.js")
         await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), False)])
-        add_extra_js_url(hass, f"{url}?v=0.5.0")
+        add_extra_js_url(hass, f"{url}?v=0.6.0")
 
     def coordinator(call: ServiceCall) -> CelloCoordinator:
         entries = [
@@ -77,6 +78,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 raise ServiceValidationError("Unknown public tariff city")
             return {"zones": catalog[data["city"]]}
         runtime = coordinator(call)
+        if call.service in DASHBOARD_SERVICES:
+            return await handle_dashboard(runtime, call)
         if call.service in SIMULATION:
             return await runtime.simulation.action(call)
         if call.service in SCHEMAS:
@@ -119,7 +122,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     for name, schema in {
         **SIMULATION,
-        **{name: {**ACCOUNT, **schema} for name, schema in SCHEMAS.items()},
+        **{name: {**ACCOUNT, **schema} for name, schema in (SCHEMAS | DASHBOARD_SERVICES).items()},
         "start_parking": {
             **MUTATION,
             **LOCATION,
@@ -141,7 +144,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             handle,
             schema=vol.Schema(schema),
             supports_response=SupportsResponse.ONLY
-            if name in SCHEMAS or name in SIMULATION or name.startswith(("get_", "public_"))
+            if name in DASHBOARD_SERVICES
+            or name in SCHEMAS
+            or name in SIMULATION
+            or name.startswith(("get_", "public_"))
             else SupportsResponse.OPTIONAL,
         )
     return True
@@ -154,11 +160,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
     await runtime.auto.load()
     await runtime.planner.load()
     await runtime.simulation.load()
+    await runtime.preferences.load()
+    await runtime.journal.load()
     await runtime.async_config_entry_first_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     runtime.auto.setup()
     runtime.planner.setup()
     runtime.simulation.setup()
+    runtime.journal.setup()
     runtime.async_update_listeners()
     entry.async_on_unload(entry.add_update_listener(options_changed))
     return True
@@ -172,7 +181,10 @@ async def options_changed(hass: HomeAssistant, entry: CelloEntry) -> None:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
+    await entry.runtime_data.journal.close()
+    return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: CelloEntry) -> None:
@@ -180,3 +192,5 @@ async def async_remove_entry(hass: HomeAssistant, entry: CelloEntry) -> None:
     await Store(hass, 1, f"cello.renewal.{entry.entry_id}", private=True).async_remove()
     await Store(hass, 1, f"cello.detection.{entry.entry_id}", private=True).async_remove()
     await Store(hass, 1, f"cello.planner.{entry.entry_id}", private=True).async_remove()
+    await Store(hass, 1, f"cello.journal.{entry.entry_id}", private=True).async_remove()
+    await Store(hass, 1, f"cello.preferences.{entry.entry_id}", private=True).async_remove()

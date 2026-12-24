@@ -672,3 +672,13 @@ async def test_unverified_plan_never_turns_on_a_disabled_switch(sim):
     await sim.at(PROMPT, SESSION)
     assert not sim.auto.enabled and sim.saved == {}
     sim.send.assert_not_awaited()
+
+
+async def test_extension_respects_budget_and_reports_specific_reason(sim):
+    await sim.at(PROMPT, SESSION)
+    sim.c.change = AsyncMock(side_effect=automatic.SpendingBlocked("מגבלה חודשית"))
+    await sim.at(EXTEND, SESSION)
+    assert not sim.writes and sim.auto.status == "blocked"
+    assert "מגבלה חודשית" in sim.send.await_args.args[2]["message"]
+    await sim.at(EXTEND + MINUTE, SESSION)
+    sim.c.change.assert_awaited_once()

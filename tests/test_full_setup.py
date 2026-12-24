@@ -193,6 +193,7 @@ async def test_setup_and_services(tmp_path):
         client.active.return_value = []
         assert (await action("get_parking"))["sessions"] == []
         assert state("binary_sensor.cello_parking_active") == "off"
+        await _check_dashboard(hass, client, owner, action)
         await _check_simulation(hass, entry, client, owner, action)
         await _check_planner(hass, entry, client, owner, action)
         client.change.assert_not_awaited()
@@ -295,6 +296,57 @@ async def test_setup_and_services(tmp_path):
             await action("get_parking")
     finally:
         await hass.async_stop(force=True)
+
+
+async def _check_dashboard(hass, client, owner, action):
+    """The new dashboard actions require a direct, signed-in administrator."""
+    place = {"vehicle": VEHICLE, "city_id": 4, "zone_id": 2}
+    caps = {"vehicle": VEHICLE, "daily": 35, "monthly": 100, "confirm": True}
+    member = await hass.auth.async_create_user("Viewer")
+    non_admin = Context(user_id=member.id)
+    indirect = Context(user_id=owner.user_id, parent_id="indirect")
+    month = datetime.now(ISRAEL).strftime("%Y-%m")
+    for name, data in (
+        ("get_journal", {}),
+        ("history_report", {"vehicle": VEHICLE}),
+        ("preferences", {"vehicle": VEHICLE}),
+        ("save_favorite", place),
+        ("remove_favorite", place),
+        ("set_limits", caps),
+        ("account_report", {"vehicle": VEHICLE, "month": month}),
+        ("search_lots", {"query": "sample"}),
+        ("download_document", {"kind": "report", "month": month}),
+    ):
+        for denied in (None, non_admin, indirect):
+            with pytest.raises(ServiceValidationError):
+                await action(name, context=denied, **data)
+    with pytest.raises(ServiceValidationError):
+        await action("preferences", context=owner, vehicle="unregistered")
+    with pytest.raises(vol.Invalid):
+        await action("set_limits", context=owner, **{**caps, "confirm": False})
+    saved = await action("save_favorite", context=owner, **place)
+    assert saved["favorites"][0]["zone"] == "חוף"
+    assert (await action("set_limits", context=owner, **caps))["monthly"] == 100
+    prefs = await action("preferences", context=owner, vehicle=VEHICLE)
+    assert prefs["daily"] == 35 and prefs["favorites"] == saved["favorites"]
+    assert not (await action("remove_favorite", context=owner, **place))["favorites"]
+    await action("set_limits", context=owner, vehicle=VEHICLE, daily=0, monthly=0, confirm=True)
+    log = await action("get_journal", context=owner)
+    assert log["status"] == "online" and any("מגבלות" in row["label"] for row in log["entries"])
+    assert VEHICLE not in str(log)
+    report = await action("history_report", context=owner, vehicle=VEHICLE)
+    assert "month" in report and "days" in report
+    with patch.object(client, "_request", new=AsyncMock(return_value={"List": [], "ParkingLots": []})):
+        data = await action("account_report", context=owner, vehicle=VEHICLE, month=month)
+        assert data["lots"] == [] and data["tolls"] == [] and data["invoices"] == []
+        assert (await action("search_lots", context=owner, query="sample"))["total"] == 0
+    with patch("custom_components.cello.dashboard_services.download_document", new=AsyncMock()) as mock:
+        mock.return_value = {"pdf": "synthetic"}
+        assert (
+            await action("download_document", context=owner, month=month, kind="report")
+        ) == mock.return_value
+        mock.assert_awaited_once_with(client, month, "report", None)
+    client.change.assert_not_awaited()
 
 
 async def _check_simulation(hass, entry, client, owner, action):

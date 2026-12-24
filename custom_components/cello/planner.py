@@ -20,6 +20,7 @@ from .automatic import DASHBOARD, GRACE
 from .availability import availability as check_availability
 from .hours import _clock
 from .plan_rates import Quote, quote
+from .preferences import SpendingBlocked
 
 if TYPE_CHECKING:
     from .coordinator import CelloCoordinator
@@ -378,6 +379,9 @@ class Planner:
             if revision:
                 self._veto.discard(revision)
             self._arm()
+        self.c.journal.record(
+            "plan_changed" if previous else "plan_weekly" if p["weekdays"] else "plan_created"
+        )
         if previous and previous.get("reminded"):
             await self._notify(previous, "התזמון עודכן", "התזכורת הקודמת אינה בתוקף. המועד החדש מופיע בלוח.")
         return await self.list_plans(user_id)
@@ -394,6 +398,7 @@ class Planner:
         finally:
             self._veto.discard(p["revision"])
             self._arm()
+        self.c.journal.record("plan_cancelled")
         if p.get("reminded"):
             await self._notify(p, "התזמון בוטל", "לא תתבצע הפעלה לפי התזמון שבוטל.")
         return await self.list_plans(user_id)
@@ -414,6 +419,7 @@ class Planner:
                     async with self._lock:
                         if self._plans.get(p["plan_id"], {}).get("revision") == p["revision"]:
                             await self._advance(p)
+                            self.c.journal.record("plan_skipped")
                             await self._notify(p, "דילוג על ההפעלה", "ההפעלה הקרובה בוטלה.")
                 finally:
                     self._veto.discard(p["revision"])
@@ -475,6 +481,7 @@ class Planner:
                     except ERRORS:
                         # A failed disk write must never lead to a payment or a retry loop.
                         self.close()
+                        self.c.journal.record("plan_interrupted")
                         await self._notify(p, "התזמונים הושהו", "שמירת המצב נכשלה. בדקו את החניה ואת השרת.")
                         return
             self._arm()
@@ -485,6 +492,7 @@ class Planner:
         if now < at:
             if p.get("sending") or now - _wake_at(p) >= GRACE:
                 await self._advance(p)
+                self.c.journal.record("plan_no_reminder")
                 await self._notify(p, "ההפעלה בוטלה", "לא ניתן היה לשלוח את התזכורת בזמן.")
                 return
             await self._put(p["plan_id"], {**p, "sending": True})
@@ -495,13 +503,14 @@ class Planner:
                 reminder=True,
             )
             await self._put(p["plan_id"], {**p, "reminded": sent})
+            self.c.journal.record("plan_reminder" if sent else "plan_no_reminder")
             if not sent:
                 await self._advance(p)
                 await self._notify(p, "ההפעלה בוטלה", "שליחת ההתראה מראש נכשלה.")
             return
-        title = "החניה לא הופעלה"
+        outcome = "plan_blocked"
         if p.get("claimed"):
-            title, reason = "נדרשת בדיקה", "הפעלה קודמת נקטעה. בדקו את החניה ב־Cello."
+            outcome, reason = "plan_check", "הפעלה קודמת נקטעה. בדקו את החניה ב־Cello."
         elif now.timestamp() >= at.timestamp() + GRACE.total_seconds():
             reason = "מועד ההפעלה חלף."
         elif p["reminder_minutes"] and not p.get("reminded"):
@@ -509,9 +518,11 @@ class Planner:
         else:
             await self._put(p["plan_id"], {**p, "claimed": True})
             try:
-                title, reason = await self._execute(p)
+                outcome, reason = await self._execute(p)
+            except SpendingBlocked as err:
+                outcome, reason = "plan_blocked", str(err)
             except ERRORS:
-                title, reason = "נדרשת בדיקה", "לא ניתן לאמת את ההפעלה. בדקו ב־Cello. לא יישלח ניסיון חוזר."
+                outcome, reason = "plan_check", "לא ניתן לאמת את ההפעלה. בדקו ב־Cello. לא יישלח ניסיון חוזר."
                 if self.c.offer_active:
                     reason = "נדרש אישור אישי נוסף. בדקו את ההצעה בלוח החניה בתוך 90 שניות."
         if p["revision"] in self._veto:
@@ -519,6 +530,12 @@ class Planner:
             return
         await self._advance(p)
         self._dispatched = None
+        self.c.journal.record(outcome)
+        title = {
+            "plan_verified": "החניה הופעלה",
+            "plan_check": "נדרשת בדיקה",
+            "plan_blocked": "החניה לא הופעלה",
+        }[outcome]
         await self._notify(p, title, reason)
 
     async def _execute(self, p: dict) -> tuple[str, str]:
@@ -527,22 +544,22 @@ class Planner:
         owner, phone = p["owner"], p["phone"]
         user = await self.hass.auth.async_get_user(owner)
         if not user or not user.is_active or not user.is_admin:
-            return "החניה לא הופעלה", "הרשאת התזמון אינה בתוקף."
+            return "plan_blocked", "הרשאת התזמון אינה בתוקף."
         await self.c.async_refresh()
         if not self.c.last_update_success:
-            return "החניה לא הופעלה", "לא ניתן לאמת את מצב החניה."
+            return "plan_blocked", "לא ניתן לאמת את מצב החניה."
         if any(s.vehicle == p["vehicle"] for s in self.c.data):
-            return "החניה לא הופעלה", "כבר קיימת חניה לרכב. החניה הקיימת לא שונתה."
+            return "plan_blocked", "כבר קיימת חניה לרכב. החניה הקיימת לא שונתה."
         if p["vehicle"] not in await self.c.client.vehicles():
-            return "החניה לא הופעלה", "הרכב אינו זמין בחשבון."
+            return "plan_blocked", "הרכב אינו זמין בחשבון."
         places = await self.c.client.locations()
         if p["location"] != f"{places[city][0]} · {places[city][1][zone]}":
-            return "החניה לא הופעלה", "פרטי האזור השתנו."
+            return "plan_blocked", "פרטי האזור השתנו."
         rows = await self.c.client.tariffs(city, zone)
         excluded = await self.c.auto._calendar(at.date())
         q = quote(at.date(), p["time"], city, zone, rows, excluded_dates=excluded)
         if not q or q.at != at or _terms(q) != _rate(p, at.date()):
-            return "החניה לא הופעלה", "לא ניתן לאמת את התעריף או את שעות התשלום שאושרו."
+            return "plan_blocked", "לא ניתן לאמת את התעריף או את שעות התשלום שאושרו."
 
         deadline = min(at.timestamp() + GRACE.total_seconds(), q.closes.timestamp())
 
@@ -566,9 +583,9 @@ class Planner:
             return False
 
         if not permitted(None):
-            return "החניה לא הופעלה", "תנאי ההפעלה השתנו. יש לבדוק את החניה."
+            return "plan_blocked", "תנאי ההפעלה השתנו. יש לבדוק את החניה."
         params = {"vehicle": p["vehicle"], "city_id": city, "zone_id": zone, "confirm": True}
         result = await self.c.auto.start_planned(owner, phone, params, p["auto_extend"], before_send)
         if not result.get("verified") or not result.get("app_verified"):
-            return "נדרשת בדיקה", "ההפעלה לא אומתה. בדקו את מצב החניה ב־Cello."
-        return "החניה הופעלה", "ההפעלה המתוזמנת אומתה מול Cello."
+            return "plan_check", "ההפעלה לא אומתה. בדקו את מצב החניה ב־Cello."
+        return "plan_verified", "ההפעלה המתוזמנת אומתה מול Cello."

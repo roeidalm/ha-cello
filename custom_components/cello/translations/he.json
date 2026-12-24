@@ -454,6 +454,147 @@
           "name": "סוג זיהוי"
         }
       }
+    },
+    "get_journal": {
+      "name": "יומן פעולות",
+      "description": "הצגת פעולות אחרונות, תוצאות אימות ומצב התקשורת.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        }
+      }
+    },
+    "history_report": {
+      "name": "הוצאות וחניות",
+      "description": "סיכומי חיובים וחניות שהסתיימו בטווח של עד 93 ימים.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "start": {
+          "name": "מתאריך"
+        },
+        "end": {
+          "name": "עד תאריך"
+        }
+      }
+    },
+    "preferences": {
+      "name": "העדפות חניה",
+      "description": "הצגת מקומות מועדפים ומגבלות הוצאה לרכב.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        }
+      }
+    },
+    "save_favorite": {
+      "name": "הוספה למועדפים",
+      "description": "שמירת עיר ואזור במועדפי החשבון.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "city_id": {
+          "name": "מזהה עיר"
+        },
+        "zone_id": {
+          "name": "מזהה אזור"
+        }
+      }
+    },
+    "remove_favorite": {
+      "name": "הסרה מהמועדפים",
+      "description": "הסרת מקום מהמועדפים ללא שינוי בחניה.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "city_id": {
+          "name": "מזהה עיר"
+        },
+        "zone_id": {
+          "name": "מזהה אזור"
+        }
+      }
+    },
+    "set_limits": {
+      "name": "שינוי מגבלות הוצאה",
+      "description": "החלת מגבלות על הפעלות והארכות בכחול־לבן דרך Home Assistant.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "daily": {
+          "name": "מגבלה יומית בשקלים (0 לביטול)"
+        },
+        "monthly": {
+          "name": "מגבלה חודשית בשקלים (0 לביטול)"
+        },
+        "confirm": {
+          "name": "אישור השינוי"
+        }
+      }
+    },
+    "account_report": {
+      "name": "שירותי Cello",
+      "description": "הצגת חיובי חניונים וכבישי אגרה לפי חודש וזמינות חשבוניות שנתיות.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "month": {
+          "name": "חודש (YYYY-MM)"
+        }
+      }
+    },
+    "download_document": {
+      "name": "הורדת מסמך PDF",
+      "description": "הכנת דוח חודשי או חשבונית אישית להורדה מהחשבון.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "kind": {
+          "name": "סוג מסמך"
+        },
+        "month": {
+          "name": "חודש (YYYY-MM)"
+        },
+        "index": {
+          "name": "מזהה חשבונית מתוך דוח החשבון"
+        }
+      }
+    },
+    "search_lots": {
+      "name": "חיפוש חניון",
+      "description": "חיפוש חניונים לפי שם או כתובת ללא בקשה לתשלום.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "query": {
+          "name": "שם או כתובת, 2 עד 64 תווים"
+        }
+      }
     }
   }
 }
