@@ -143,6 +143,7 @@ class CelloClient:
         self._session_id = session_id or str(uuid4()).upper()
         self._token = token
         self.customer_id = customer_id
+        self.catalog: dict | None = None
 
     async def _request(
         self,
@@ -152,7 +153,10 @@ class CelloClient:
         params: dict | None = None,
         public: bool = False,
         fresh: bool = False,
+        method: str | None = None,
     ) -> dict:
+        if method is not None and (route != "Car" or method not in {"DELETE", "PUT", "POST"}):
+            raise CelloError("Unsupported Cello method")
         headers = {
             "Content-Type": "application/json",
             "Accept-Language": "he-IL",
@@ -172,7 +176,7 @@ class CelloClient:
             headers["Authorization"] = f"Basic {self._token}"
         try:
             async with self.session.request(
-                "GET" if body is None else "POST",
+                method or ("GET" if body is None else "POST"),
                 BASE_URL + route,
                 headers=headers,
                 params=params,
@@ -227,7 +231,14 @@ class CelloClient:
         ]
 
     async def vehicles(self) -> list[str]:
-        doc = await self._request("Car")
+        from .vehicles_api import parse_vehicles
+
+        doc = await self._request("Car", fresh=True)
+        try:
+            self.catalog = parse_vehicles(doc)
+        except CelloError:
+            # Incomplete management metadata must not interrupt live parking monitoring.
+            self.catalog = None
         return sorted({_required_str(row.get("Number")) for row in _rows(doc, "Cars")})
 
     async def locations(self) -> Locations:

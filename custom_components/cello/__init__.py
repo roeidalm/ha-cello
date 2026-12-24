@@ -52,7 +52,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         url = "/cello-static/cello-card.js"
         path = Path(__file__).with_name("cello-card.js")
         await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), False)])
-        add_extra_js_url(hass, f"{url}?v=0.6.0")
+        add_extra_js_url(hass, f"{url}?v=0.7.0")
 
     def coordinator(call: ServiceCall) -> CelloCoordinator:
         entries = [
@@ -104,6 +104,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             try:
                 return {"schedules": await runtime.client.tariffs(city, zone)}
             except AuthError as err:
+                await runtime.journal.failed(auth=True)
                 runtime.entry.async_start_reauth(hass)
                 raise HomeAssistantError("Sign in to Cello again") from err
             except CelloError as err:
@@ -157,6 +158,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
     client = CelloClient(async_get_clientsession(hass), **entry.data)
     runtime = entry.runtime_data = CelloCoordinator(hass, entry, client)
     entry.async_on_unload(runtime.dismiss)
+    await runtime.fleet.load()
     await runtime.auto.load()
     await runtime.planner.load()
     await runtime.simulation.load()
@@ -194,3 +196,4 @@ async def async_remove_entry(hass: HomeAssistant, entry: CelloEntry) -> None:
     await Store(hass, 1, f"cello.planner.{entry.entry_id}", private=True).async_remove()
     await Store(hass, 1, f"cello.journal.{entry.entry_id}", private=True).async_remove()
     await Store(hass, 1, f"cello.preferences.{entry.entry_id}", private=True).async_remove()
+    await Store(hass, 1, f"cello.fleet.{entry.entry_id}", private=True).async_remove()

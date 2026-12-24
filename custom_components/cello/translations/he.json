@@ -595,6 +595,108 @@
           "name": "שם או כתובת, 2 עד 64 תווים"
         }
       }
+    },
+    "fleet": {
+      "name": "הרכבים שלי",
+      "description": "הצגת כלי הרכב, החניות, שיוכי ההתראות וההארכה של כל רכב.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        }
+      }
+    },
+    "vehicle_preview": {
+      "name": "בדיקת שינוי רכב",
+      "description": "בדיקה מקדימה להוספה, שינוי כינוי או הסרה בחשבון Cello.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "operation": {
+          "name": "סוג שינוי"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "nickname": {
+          "name": "כינוי לרכב"
+        }
+      }
+    },
+    "vehicle_commit": {
+      "name": "אישור שינוי ברכב",
+      "description": "ביצוע שינוי בחשבון Cello לאחר בדיקה ואישור אישי, ואימות ברשימת הרכבים.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "preview_id": {
+          "name": "מזהה אישור חד־פעמי"
+        },
+        "confirm": {
+          "name": "אישור השינוי"
+        }
+      }
+    },
+    "vehicle_settings": {
+      "name": "העדפות רכב",
+      "description": "שמירת רכב קבוע למשתמש או שיוך רכב לאייפון של מנהל פעיל בבית.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "default_vehicle": {
+          "name": "הרכב הקבוע שלי"
+        },
+        "phone_id": {
+          "name": "מזהה אייפון לשיוך, ריק להסרה"
+        },
+        "confirm": {
+          "name": "אישור השינוי"
+        }
+      }
+    },
+    "set_renewal": {
+      "name": "הארכה אוטומטית לרכב",
+      "description": "הפעלה או כיבוי של הארכה אוטומטית בתשלום לרכב הנבחר בלבד.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "enabled": {
+          "name": "לאשר הארכות בתשלום ללא תגובה"
+        },
+        "confirm": {
+          "name": "אישור השינוי"
+        }
+      }
+    },
+    "renewal_action": {
+      "name": "מענה לבקשת הארכה או הפעלה למחר",
+      "description": "דילוג על הארכה, אישור הפעלה למחר או ביטולה לרכב המסוים.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "action": {
+          "name": "פעולה"
+        },
+        "confirm": {
+          "name": "אישור השינוי"
+        },
+        "expected_at": {
+          "name": "המועד שהוצג לאישור (ISO 8601)"
+        }
+      }
     }
   }
 }

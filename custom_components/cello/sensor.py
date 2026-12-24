@@ -57,7 +57,7 @@ class CelloSensor(CelloEntity, SensorEntity):
     def native_value(self):
         c = self.coordinator
         if self.key == "last_verification":
-            return c.last_result.get("status")
+            return c.visible_result.get("status")
         if self.key == "detection_status":
             return c.simulation.status
         if self.key == "auto_status":
@@ -101,16 +101,16 @@ class CelloSensor(CelloEntity, SensorEntity):
     def extra_state_attributes(self):
         c = self.coordinator
         if self.key == "last_verification":
-            return dict(c.last_result)
+            return dict(c.visible_result)
         if self.key == "detection_status":
             return dict(c.simulation.attributes)
         if self.key == "auto_status":
-            return c.auto.attributes
+            return {**c.auto.attributes, "profiles": c.auto.profiles, "auth_issue": c.journal.auth_issue}
         if self.key == "settled_today":
             result = c.stats.summary(c.data or [], c.vehicle)
             return {"seconds": result.settled_seconds, "count": result.settled_count}
         if self.key == "active_sessions":
-            return {"sessions": [p.summary() for p in c.data or []]}
+            return {"sessions": [c.session_details(p) for p in c.data or []]}
         if self.key == "tariff":
             return {
                 "city_id": c.city_id,

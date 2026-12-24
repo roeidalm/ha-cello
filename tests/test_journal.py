@@ -377,6 +377,7 @@ async def test_auto_controls_and_human_decision_have_safe_labels(sim):
     await sim.poll()
     auto = sim.c.auto
     auto._store = AsyncMock()
+    auto._store.async_load.side_effect = lambda: deepcopy(auto._store.async_save.await_args.args[0])
     await auto.disable(OWNER)
     await auto.enable(OWNER)
     auto.state.update(
@@ -397,6 +398,7 @@ async def test_plan_approved_updated_cancelled_no_user_data(sim):
     await sim.poll()
     scheduler = sim.c.planner
     scheduler._store = AsyncMock()
+    scheduler._store.async_load.side_effect = lambda: deepcopy(scheduler._store.async_save.await_args.args[0])
     scheduler._arm = Mock()
     scheduler._check = Mock()
     scheduler._started = True

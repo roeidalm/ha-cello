@@ -83,6 +83,9 @@ class Simulation:
         self.c.async_refresh = AsyncMock()
         self.c.stats.update = AsyncMock()
         self.c.auto._store = AsyncMock()
+        self.c.auto._store.async_load.side_effect = lambda: deepcopy(
+            self.c.auto._store.async_save.await_args.args[0]
+        )
         self.c.auto._started = True
         self.c.auto._calendar = AsyncMock(return_value=frozenset())
 

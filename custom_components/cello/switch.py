@@ -1,4 +1,4 @@
-"""Persistent single-vehicle renewal preference."""
+"""Independent renewal preference of the currently selected vehicle."""
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.exceptions import ServiceValidationError

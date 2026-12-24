@@ -214,8 +214,11 @@ class ParkingSimulation:
                 return
             new = {}
             if enable:
-                phone = _phone(self.hass, user_id)
-                if not phone or self.c.vehicle not in self.c.vehicles:
+                car = self.c.vehicle
+                fleet = getattr(self.c, "fleet", None)
+                binding = await fleet.check_owner(car, user_id) if fleet else None
+                phone = _phone(self.hass, user_id, binding["phone_id"] if binding else None)
+                if not phone or car not in self.c.vehicles or car != self.c.vehicle:
                     raise ServiceValidationError("יש לבחור רכב ולחבר אייפון יחיד לחשבון.")
                 new = {"owner": user_id, "phone": phone[0].entry_id, "vehicle": self.c.vehicle}
             await self.store.async_save(new)

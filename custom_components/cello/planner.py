@@ -16,7 +16,18 @@ from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
 from .api import ISRAEL, CelloError
-from .automatic import DASHBOARD, GRACE
+from .automatic import (
+    BAD_STORAGE,
+    DASHBOARD,
+    GRACE,
+    STORE_ERRORS,
+    ApprovalStorageError,
+    load_approvals,
+    offer_pending,
+    save_approvals,
+    stop_pending,
+    vehicle_label,
+)
 from .availability import availability as check_availability
 from .hours import _clock
 from .plan_rates import Quote, quote
@@ -65,7 +76,10 @@ def _wake_at(p: dict) -> datetime:
 
 
 def _rate(p: dict, day: date) -> dict:
-    return next(r for r in p["rates"] if r["weekday"] == day.isoweekday() % 7)
+    matches = [r for r in p["rates"] if r["weekday"] == day.isoweekday() % 7]
+    if len(matches) != 1:
+        raise ValueError
+    return matches[0]
 
 
 def _slot(p: dict, rate: dict) -> str:
@@ -123,8 +137,27 @@ class Planner:
         self._started = False
 
     async def load(self) -> None:
-        self._store = Store(self.hass, 1, f"cello.planner.{self.entry.entry_id}", private=True)
-        self._plans = await self._store.async_load() or {}
+        self._store = Store(
+            self.hass, 1, f"cello.planner.{self.entry.entry_id}", private=True, atomic_writes=True
+        )
+        try:
+            plans = await load_approvals(self.hass, self._store)
+            for plan_id, p in plans.items():
+                if not isinstance(p, dict) or p.get("plan_id") != plan_id or not set(PUBLIC) <= p.keys():
+                    raise ValueError
+                if not all(isinstance(p[k], str) and p[k] for k in ("owner", "phone", "revision", "vehicle")):
+                    raise ValueError
+                if type(p["auto_extend"]) is not bool or not datetime.fromisoformat(p["next_at"]).tzinfo:
+                    raise ValueError
+                if not isinstance(p["weekdays"], list) or not isinstance(p["rates"], list):
+                    raise ValueError
+                if any(type(p.get(k, False)) is not bool for k in ("reminded", "sending", "claimed")):
+                    raise ValueError
+                _rate(p, _at(p).date())
+                _wake_at(p)
+            self._plans = plans
+        except (*STORE_ERRORS, OverflowError) as err:
+            raise ApprovalStorageError(BAD_STORAGE) from err
 
     def setup(self) -> None:
         self.entry.async_on_unload(self.close)
@@ -158,7 +191,11 @@ class Planner:
             plans[plan_id] = value
         else:
             del plans[plan_id]
-        await self._store.async_save(plans)
+        try:
+            await save_approvals(self.hass, self._store, plans, self._plans)
+        except STORE_ERRORS as err:
+            self.close()
+            raise ApprovalStorageError(BAD_STORAGE) from err
         self._plans = plans
 
     def conflicts(self, vehicle: str, day: date) -> bool:
@@ -170,7 +207,7 @@ class Planner:
         return False
 
     def _check(self, p: dict) -> None:
-        auto = self.c.auto
+        auto = self.c.auto.for_vehicle(p["vehicle"])
         auto.check_plan(p["owner"], p["phone"], p["vehicle"], p["auto_extend"])
         if auto.status == "scheduled" and auto.state["vehicle"] == p["vehicle"]:
             day = auto._time("tomorrow_at").date()
@@ -229,7 +266,7 @@ class Planner:
         # Only the owner may inspect the time, location, revision or kind of prior approval.
         opening = datetime.fromisoformat(result["next_at"]).astimezone(ISRAEL)
         day = opening.date()
-        auto = self.c.auto
+        auto = self.c.auto.for_vehicle(car)
         if auto.status == "scheduled" and auto.state.get("vehicle") == car:
             morning = auto._time("tomorrow_at")
             if morning.date() == day:
@@ -285,9 +322,6 @@ class Planner:
             self._owned(owner, args)
         p = {k: args[k] for k in FIELDS}
         city, zone = p["city_id"], p["zone_id"]
-        phones = self.c.auto._phones(owner)
-        if len(phones) != 1:
-            raise ServiceValidationError("נדרש טלפון אחד מחובר למשתמש לשליחת התראות.")
         weekdays = p["weekdays"]
         if (
             p["vehicle"] not in self.c.vehicles
@@ -304,7 +338,7 @@ class Planner:
             raise ServiceValidationError("יש לבדוק את הרכב, האזור, ההתראה וימי החזרה.")
         p.update(
             owner=owner,
-            phone=next(iter(phones)),
+            phone=await self.c.auto.for_vehicle(p["vehicle"]).phone_for(owner),
             weekdays=sorted(weekdays),
             location=f"{self.c.locations[city][0]} · {self.c.locations[city][1][zone]}",
         )
@@ -363,14 +397,12 @@ class Planner:
             self._veto.add(revision)
         previous = None
         try:
-            async with self._lock, self.c.auto._lock:
+            auto = self.c.auto.for_vehicle(p["vehicle"])
+            async with self._lock, auto._lock:
                 if revision:
                     previous = self._owned(user_id, p)
-                if (
-                    not self._started
-                    or monotonic() >= deadline
-                    or p["phone"] not in self.c.auto._phones(user_id)
-                ):
+                await auto.phone_for(user_id, p["phone"])
+                if not self._started or monotonic() >= deadline or p["vehicle"] not in self.c.vehicles:
                     raise ServiceValidationError("הטלפון או האישור אינם זמינים. נסו שוב.")
                 self._check(p)
                 plan_id = p.get("plan_id") or uuid4().hex
@@ -428,10 +460,15 @@ class Planner:
 
     async def _notify(self, p: dict, title: str, text: str, *, reminder=False) -> bool:
         title = f"Cello · {title}"
-        text = f"רכב שמסתיים ב־{p['vehicle'][-3:]} · {p['location']}\n{text}"
+        text = f"{vehicle_label(self.c, p['vehicle'])} · {p['location']}\n{text}"
         extra = {"url": DASHBOARD, "tag": f"cello_plan_{p['plan_id']}"}
         persistent_notification.async_create(self.hass, text, title, extra["tag"])
-        phone = self.c.auto._phones(p["owner"]).get(p["phone"])
+        auto = self.c.auto.for_vehicle(p["vehicle"])
+        try:
+            await auto.phone_for(p["owner"], p["phone"])
+        except ServiceValidationError:
+            return False
+        phone = auto._phones(p["owner"]).get(p["phone"])
         if not phone:
             return False
         if reminder:
@@ -523,7 +560,7 @@ class Planner:
                 outcome, reason = "plan_blocked", str(err)
             except ERRORS:
                 outcome, reason = "plan_check", "לא ניתן לאמת את ההפעלה. בדקו ב־Cello. לא יישלח ניסיון חוזר."
-                if self.c.offer_active:
+                if offer_pending(self.c, p["vehicle"]):
                     reason = "נדרש אישור אישי נוסף. בדקו את ההצעה בלוח החניה בתוך 90 שניות."
         if p["revision"] in self._veto:
             # The owner requested cancellation or an edit before the final guard.
@@ -542,6 +579,7 @@ class Planner:
         at = _at(p)
         city, zone = p["city_id"], p["zone_id"]
         owner, phone = p["owner"], p["phone"]
+        auto = self.c.auto.for_vehicle(p["vehicle"])
         user = await self.hass.auth.async_get_user(owner)
         if not user or not user.is_active or not user.is_admin:
             return "plan_blocked", "הרשאת התזמון אינה בתוקף."
@@ -570,10 +608,10 @@ class Planner:
                 and user.is_admin
                 and self._started
                 and p["revision"] not in self._veto
-                and not self.c.stop_request
-                and not self.c.offer_active
+                and not stop_pending(self.c, p["vehicle"])
+                and not offer_pending(self.c, p["vehicle"])
                 and at.timestamp() <= _now().timestamp() < deadline
-                and phone in self.c.auto._phones(owner)
+                and phone in auto._phones(owner)
             )
 
         def before_send(before) -> bool:
@@ -585,7 +623,7 @@ class Planner:
         if not permitted(None):
             return "plan_blocked", "תנאי ההפעלה השתנו. יש לבדוק את החניה."
         params = {"vehicle": p["vehicle"], "city_id": city, "zone_id": zone, "confirm": True}
-        result = await self.c.auto.start_planned(owner, phone, params, p["auto_extend"], before_send)
+        result = await auto.start_planned(owner, phone, params, p["auto_extend"], before_send)
         if not result.get("verified") or not result.get("app_verified"):
             return "plan_check", "ההפעלה לא אומתה. בדקו את מצב החניה ב־Cello."
         return "plan_verified", "ההפעלה המתוזמנת אומתה מול Cello."

@@ -368,3 +368,294 @@ test("lot search sends only the explicit query and escapes all returned labels",
   assert.match(card.html, /1 מתוך 27.*&lt;מרכז&gt;.*מנויים.*&lt;פעיל&gt;/s);
   assert.doesNotMatch(card.html, /data-do="(pay|start|stop|extend)/);
 });
+
+// Synthetic cars share their last three digits so a suffix can never stand in for a vehicle ID.
+const firstCar = "000001";
+const secondCar = "010001";
+const end = "2030-02-07T17:42:00+02:00";
+function garage() {
+  const card = dashboard([
+    { ...plan, vehicle: firstCar, location: "מרכז", rates: [], price: 3 },
+    { ...plan, vehicle: secondCar, location: "מערב", rates: [], price: 5, plan_id: "other" },
+  ]);
+  const sessions = [firstCar, secondCar].map((vehicle, i) => ({
+    vehicle,
+    session_id: 10 + i,
+    starts: today,
+    ends: end,
+    location: i ? "עיר <מערב>" : "מרכז",
+    minutes_remaining: i ? 7 : 42,
+    hourly_rate: i ? 5 : 3,
+  }));
+  const profiles = {
+    [firstCar]: { enabled: false, status: "off", can_skip: false },
+    [secondCar]: {
+      enabled: true,
+      status: "monitoring",
+      vehicle_suffix: "001",
+      can_skip: true,
+      extends_at: end,
+    },
+  };
+  const data = {
+    cars: [
+      { vehicle: firstCar, nickname: "מכונית <א>", removable: true },
+      { vehicle: secondCar, nickname: "שנייה", removable: false, reason: "רכב בשימוש" },
+    ],
+    user_id: "admin",
+    default_vehicle: secondCar,
+    pending: [{ vehicle: "020001", nickname: "ממתין <חדש>" }],
+    phones: [{ phone_id: "phone", user_id: "admin", phone_name: "אייפון", user_name: "<מנהל>" }],
+  };
+  Object.assign(card.ha.states, {
+    "select.cello_vehicle": { state: firstCar, attributes: { options: [firstCar, secondCar] } },
+    "sensor.cello_active_sessions": { state: "2", attributes: { sessions } },
+    "binary_sensor.cello_parking_active": { state: "on", attributes: { vehicle: firstCar, session_id: 10 } },
+    "sensor.cello_parking_starts": { state: today },
+    "sensor.cello_parking_ends": { state: end },
+    "sensor.cello_auto_status": { state: "off", attributes: { profiles } },
+    "switch.cello_auto_extend": { state: "off" },
+  });
+  card.draft = null;
+  card.fleetData = data;
+  card.notice = () => {};
+  card.paint = () => {};
+  card.dialog.close = () => {
+    card.dialog.open = false;
+  };
+  const inputs = {};
+  card.sheet = { querySelector: (key) => (inputs[key] ??= {}) };
+  const calls = [];
+  card.read = async (service, args) => {
+    if (service === "fleet") return data;
+    calls.push([service, { ...args }]);
+    return { verified: true, vehicle: args.vehicle, message: "אומת" };
+  };
+  return { card, inputs, sessions, profiles, data, calls, states: card.ha.states };
+}
+
+test("parallel sessions, costs, plans and renewal are shown for the right vehicle even with identical suffixes", async () => {
+  const { card, states, calls } = garage();
+  assert.match(card.activeCars(), /000001.*מרכז.*010001.*&lt;מערב&gt;.*soon/s);
+  assert.match(card.live(), /3\.00 ₪.*data-do="extend".*data-do="stop"/s);
+  assert.match(card.costs(), /מכונית &lt;א&gt;.*000001/);
+  assert.match(card.scheduleList(), /מרכז/);
+  assert.doesNotMatch(card.scheduleList(), /מערב/);
+  assert.match(card.renewal(), /aria-checked="false"/);
+  assert.doesNotMatch(card.renewal(), /data-do="skip"/);
+  card.service = async (key, args, domain) => {
+    assert.equal(domain, "select");
+    assert.equal(key, "select_option");
+    assert.equal(args.entity_id, "select.cello_vehicle");
+    states[args.entity_id].state = args.option;
+  };
+  await card.action("chooseCar", secondCar);
+  // Selector and sensors arrive over separate state events. Stale controls stay hidden.
+  assert.doesNotMatch(card.live(), /data-do="(start|stop|extend)"/);
+  states["binary_sensor.cello_parking_active"].attributes = { vehicle: secondCar, session_id: 11 };
+  assert.match(card.live(), /5\.00 ₪/);
+  assert.match(card.scheduleList(), /מערב/);
+  assert.doesNotMatch(card.scheduleList(), /מרכז/);
+  assert.match(card.renewal(), /aria-checked="true".*data-do="skip"/s);
+  assert.deepEqual(calls, []);
+});
+
+test("renewal settings and decisions use explicit vehicles and reject stale paid consent", async () => {
+  const { card, states, calls, profiles } = garage();
+  await card.action("switch", firstCar);
+  assert.match(card.html, /000001.*30 דקות.*5 דקות.*אישור הארכות בתשלום/s);
+  states["select.cello_vehicle"].state = secondCar;
+  await assert.rejects(card.action("enable"), /השתנו/);
+  await assert.rejects(card.action("skip", firstCar), /השתנתה/);
+  assert.deepEqual(calls, []);
+  await card.action("switch", secondCar);
+  await card.action("disable");
+  await assert.rejects(card.action("disable"), /השתנו/);
+  await card.action("skip", secondCar);
+  profiles[secondCar] = { ...profiles[secondCar], status: "offer", tomorrow_at: next, tomorrow_price: 3 };
+  await card.action("approveTomorrow", secondCar);
+  states["select.cello_vehicle"].state = firstCar;
+  await assert.rejects(card.action("payTomorrow"), /השתנו/);
+  await card.action("switch", firstCar);
+  await card.action("enable");
+  assert.deepEqual(calls, [
+    ["set_renewal", { vehicle: secondCar, enabled: false, confirm: true }],
+    ["renewal_action", { vehicle: secondCar, action: "skip", expected_at: end, confirm: true }],
+    ["set_renewal", { vehicle: firstCar, enabled: true, confirm: true }],
+  ]);
+});
+
+test("morning approval is bound to the visible car and the exact start time", async () => {
+  const { card, states, profiles, calls } = garage();
+  states["select.cello_vehicle"].state = secondCar;
+  profiles[secondCar] = { enabled: true, status: "offer", tomorrow_at: next, tomorrow_price: 3 };
+  await card.action("approveTomorrow", secondCar);
+  profiles[secondCar].tomorrow_price = 5;
+  await assert.rejects(card.action("payTomorrow"), /השתנו/);
+  assert.deepEqual(calls, []);
+  await card.action("approveTomorrow", secondCar);
+  await card.action("payTomorrow");
+  await assert.rejects(card.action("payTomorrow"), /השתנו/);
+  assert.deepEqual(calls, [
+    ["renewal_action", { vehicle: secondCar, action: "tomorrow", expected_at: next, confirm: true }],
+  ]);
+});
+
+test("a Cello offer for another vehicle never exposes a paid approval", async () => {
+  const { card, states } = garage();
+  states["button.cello_review_offer"] = { state: "unknown" };
+  states["sensor.cello_last_verification"] = { attributes: { vehicle: secondCar } };
+  assert.doesNotMatch(card.live(), /data-do="offer"/);
+  states["sensor.cello_last_verification"].attributes.vehicle = firstCar;
+  card.press = async (key) => {
+    assert.equal(key, "review_offer");
+    throw Error("הודעה");
+  };
+  await card.action("offer");
+  states["select.cello_vehicle"].state = secondCar;
+  await assert.rejects(card.action("payOffer"), /השתנו/);
+});
+
+test("stop approval cannot cross a vehicle change and a pending stop blocks selection", async () => {
+  const { card, states } = garage();
+  const pending = { vehicle: firstCar, session_id: 10, expires_at: "2030-02-07T17:01:00+02:00" };
+  card.read = async (service, data) => {
+    assert.equal(service, "request_stop");
+    assert.equal(data.vehicle, firstCar);
+    states["binary_sensor.cello_stop_pending"] = { state: "on", attributes: pending };
+    return { pending: true, ...pending };
+  };
+  await card.action("extend");
+  await card.action("stop");
+  assert.match(card.html, /אישור סיום חניה.*000001.*לסיים עכשיו/s);
+  await assert.rejects(card.action("chooseCar", secondCar), /בקשת האישור/);
+  states["select.cello_vehicle"].state = secondCar;
+  await assert.rejects(card.action("payStop"), /האישור פג/);
+  await assert.rejects(card.action("payExtend"), /החניה השתנתה/);
+});
+
+test("pending fleet rows are display-only and an active or assigned vehicle cannot be removed", async () => {
+  const { card, data, inputs, calls } = garage();
+  await card.action("fleet");
+  assert.match(card.html, /ממתין &lt;חדש&gt;.*ממתין לאישור Cello/s);
+  assert.doesNotMatch(card.html, /data-id="020001"/);
+  await card.action("manageCar", firstCar);
+  assert.match(card.html, /לא ניתן להסיר/);
+  assert.doesNotMatch(card.html, /data-do="deleteCar"/);
+  assert.equal(inputs["[name=phone]"].disabled, true);
+  await assert.rejects(card.action("deleteCar", firstCar), /לא ניתן להסיר/);
+  data.cars[0].assigned_user = "another";
+  assert.doesNotMatch(card.live(), /data-do="(stop|extend)"/);
+  assert.match(card.renewal(), /disabled/);
+  assert.deepEqual(calls, []);
+});
+
+test("adding a car submits only the reviewed preview once and never treats pending as verified", async () => {
+  const { card, inputs, calls, data } = garage();
+  card.read = async (service, args) => {
+    if (service === "fleet") return data;
+    calls.push([service, { ...args }]);
+    if (service === "vehicle_preview") return { ...args, preview_id: "sample", message: "בדיקה" };
+    return { pending: true, vehicle: "030001", message: "<ממתין>" };
+  };
+  await card.action("addCar");
+  inputs["[name=plate]"] = { value: "000" };
+  inputs["[name=nickname]"] = { value: " <כינוי> " };
+  await assert.rejects(card.action("reviewCar"), /מספר רישוי/);
+  inputs["[name=plate]"].value = "02-0001";
+  await assert.rejects(card.action("reviewCar"), /ממתין/);
+  inputs["[name=plate]"].value = "03-0001";
+  await card.action("reviewCar");
+  assert.match(card.html, /030001.*&lt;כינוי&gt;.*saveCar/s);
+  assert.deepEqual(calls, [
+    ["vehicle_preview", { operation: "add", vehicle: "030001", nickname: "<כינוי>" }],
+  ]);
+  await card.action("saveCar");
+  assert.match(card.html, /ממתינה לאישור.*&lt;ממתין&gt;/s);
+  assert.doesNotMatch(card.html, /השינוי אומת/);
+  await assert.rejects(card.action("saveCar"), /בחירת הרכב/);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], ["vehicle_commit", { preview_id: "sample", confirm: true }]);
+});
+
+test("rename confirms before saving and removal requires retyping the exact number and an inactive car", async () => {
+  const { card, inputs, calls, sessions, states, data } = garage();
+  const session = sessions.shift();
+  states["binary_sensor.cello_parking_active"].state = "off";
+  card.read = async (service, args) => {
+    if (service === "fleet") return data;
+    calls.push([service, { ...args }]);
+    if (service === "vehicle_preview") return { ...args, preview_id: args.operation };
+    return { verified: true, vehicle: firstCar, message: "אומת" };
+  };
+  await card.action("manageCar", firstCar);
+  await card.action("renameCar", firstCar);
+  inputs["[name=nickname]"] = { value: "כינוי חדש" };
+  await card.action("reviewCar");
+  assert.match(card.html, /כינוי נוכחי.*מכונית &lt;א&gt;.*כינוי חדש.*שמירת כינוי/s);
+  assert.equal(calls.length, 1);
+  await card.action("saveCar");
+  await card.action("manageCar", firstCar);
+  await card.action("deleteCar", firstCar);
+  assert.match(card.html, /מכונית &lt;א&gt;.*אימות מספר רישוי/s);
+  inputs["[name=verifyPlate]"] = { value: secondCar };
+  await assert.rejects(card.action("saveCar"), /אינו תואם/);
+  inputs["[name=verifyPlate]"].value = firstCar;
+  sessions.push(session);
+  await assert.rejects(card.action("saveCar"), /מצב הרכב השתנה/);
+  assert.equal(calls.length, 3);
+  sessions.pop();
+  await card.action("saveCar");
+  assert.deepEqual(calls[3], ["vehicle_commit", { preview_id: "delete", confirm: true }]);
+});
+
+test("default and notification phone review preserves existing renewal and rejects concurrent edits", async () => {
+  const { card, sessions, data, calls, inputs } = garage();
+  sessions.pop();
+  data.default_vehicle = null;
+  await card.action("manageCar", secondCar);
+  assert.match(card.html, /&lt;מנהל&gt; · אייפון/);
+  inputs["[name=phone]"] = { value: "phone" };
+  inputs["[name=preferred]"] = { checked: true };
+  await card.action("reviewSettings");
+  assert.match(card.html, /010001.*הרכב הקבוע.*אייפון.*שמירת הגדרות/s);
+  data.default_vehicle = firstCar;
+  await assert.rejects(card.action("saveSettings"), /הגדרות הרכב השתנו/);
+  assert.equal(calls.length, 0);
+  await card.action("manageCar", secondCar);
+  await card.action("reviewSettings");
+  await card.action("saveSettings");
+  assert.deepEqual(calls, [
+    ["vehicle_settings", { vehicle: secondCar, phone_id: "phone", default_vehicle: true, confirm: true }],
+  ]);
+});
+
+test("no cars and expired login stay visible without automatic selections or parking actions", async () => {
+  const { card, states, data, calls } = garage();
+  states["select.cello_vehicle"] = { state: "unknown", attributes: { options: [] } };
+  data.cars = [];
+  states["sensor.cello_auto_status"].attributes.auth_issue = true;
+  assert.match(card.activeCars(), /SMS/);
+  assert.match(card.live(), /בחירת רכב/);
+  await card.action("fleet");
+  assert.match(card.html, /אין רכבים.*הוספת רכב/s);
+  assert.deepEqual(calls, []);
+});
+
+test("personal default fills an empty form without changing the household selection", async () => {
+  const { card, states } = garage();
+  states["select.cello_vehicle"].state = "unknown";
+  card.read = async (name) => {
+    assert.equal(name, "get_locations");
+    return { cities: [] };
+  };
+  card.loadZones = card.readFavorites = card.drawForm = () => {};
+  await card.form("weekly");
+  assert.equal(card.draft.vehicle, secondCar);
+  assert.equal(card.draft.auto_extend, true);
+  assert.equal(card.vehicle, "unknown");
+  states["select.cello_vehicle"].state = firstCar;
+  await card.form("weekly");
+  assert.equal(card.draft.vehicle, firstCar);
+  assert.equal(card.draft.auto_extend, false);
+});

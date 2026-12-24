@@ -1,5 +1,6 @@
 """Load the packaged platforms and drive the actual HA service registry offline."""
 
+from dataclasses import replace
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -165,7 +166,7 @@ async def test_setup_and_services(tmp_path):
                 context=Context(user_id=user.id),
             )
 
-        auto = entry.runtime_data.auto
+        auto = entry.runtime_data.auto.for_vehicle(VEHICLE)
         with (
             patch.object(auto, "_phones", return_value={"demo": "mobile_app_test"}),
             patch("custom_components.cello.automatic._now", return_value=NOW),
@@ -193,6 +194,7 @@ async def test_setup_and_services(tmp_path):
         client.active.return_value = []
         assert (await action("get_parking"))["sessions"] == []
         assert state("binary_sensor.cello_parking_active") == "off"
+        await _check_fleet(hass, client, owner, action)
         await _check_dashboard(hass, client, owner, action)
         await _check_simulation(hass, entry, client, owner, action)
         await _check_planner(hass, entry, client, owner, action)
@@ -298,6 +300,58 @@ async def test_setup_and_services(tmp_path):
         await hass.async_stop(force=True)
 
 
+async def _check_fleet(hass, client, owner, action):
+    """End-to-end registry, HA storage, live session attributes and a synthetic nickname change."""
+    other = "12340000"
+    expected = {VEHICLE, other}
+    client.active.return_value = [
+        PARKED,
+        replace(PARKED, vehicle=other, id=1000, start=NOW - timedelta(minutes=30)),
+    ]
+    await action("get_parking")
+    state = hass.states.get("sensor.cello_active_sessions")
+    assert state.state == "2"
+    assert {row["vehicle"] for row in state.attributes["sessions"]} == expected
+    assert all(row["hourly_rate"] == 7 and row["paid_until"] for row in state.attributes["sessions"])
+    profiles = hass.states.get("sensor.cello_auto_status").attributes["profiles"]
+    assert set(profiles) == expected and not any(row["enabled"] for row in profiles.values())
+    assert owner.user_id not in str(profiles)
+    first = await action("fleet", context=owner)
+    assert not first["auth_issue"] and not first["default_vehicle"]
+    assert [car["totals"]["active_seconds"] for car in first["cars"]] == [3600, 1800]
+    assert not any(row["removable"] for row in first["cars"])
+    assert (
+        await action("vehicle_settings", context=owner, vehicle=other, default_vehicle=True, confirm=True)
+    )["verified"]
+    assert (await action("fleet", context=owner))["default_vehicle"] == other
+    assert hass.states.get("select.cello_vehicle").state == VEHICLE
+    assert (
+        await action("vehicle_settings", context=owner, vehicle=other, default_vehicle=False, confirm=True)
+    )["verified"]
+    client.active.return_value = []
+    await action("get_parking")
+    before = {
+        "Cars": [{"Number": VEHICLE, "RowNumber": 0}, {"Number": other, "RowNumber": 1}],
+        "PendingCars": [],
+    }
+    after = {"Cars": [before["Cars"][0], dict(before["Cars"][1], Nickname="demo")], "PendingCars": []}
+    with patch.object(client, "_request", new=AsyncMock(side_effect=[before, before, {}, after])) as api:
+        response = await action(
+            "vehicle_preview", context=owner, operation="rename", vehicle=other, nickname="demo"
+        )
+        key = response["preview_id"]
+        assert api.await_count == 1 and api.await_args.kwargs == {"fresh": True}
+        with pytest.raises(vol.Invalid):
+            await action("vehicle_commit", context=owner, preview_id=key, confirm=False)
+        saved = await action("vehicle_commit", context=owner, preview_id=key, confirm=True)
+        assert saved["verified"] and saved["vehicle"] == other
+        assert api.await_count == 4 and api.await_args_list[2].kwargs["method"] == "PUT"
+        with pytest.raises(ServiceValidationError):
+            await action("vehicle_commit", context=owner, preview_id=key, confirm=True)
+        assert (await action("fleet", context=owner))["cars"][1]["nickname"] == "demo"
+    client.change.assert_not_awaited()
+
+
 async def _check_dashboard(hass, client, owner, action):
     """The new dashboard actions require a direct, signed-in administrator."""
     place = {"vehicle": VEHICLE, "city_id": 4, "zone_id": 2}
@@ -307,6 +361,12 @@ async def _check_dashboard(hass, client, owner, action):
     indirect = Context(user_id=owner.user_id, parent_id="indirect")
     month = datetime.now(ISRAEL).strftime("%Y-%m")
     for name, data in (
+        ("fleet", {}),
+        ("vehicle_preview", {"operation": "delete", "vehicle": VEHICLE}),
+        ("vehicle_commit", {"preview_id": "sample", "confirm": True}),
+        ("vehicle_settings", {"vehicle": VEHICLE, "default_vehicle": True, "confirm": True}),
+        ("set_renewal", {"vehicle": VEHICLE, "enabled": True, "confirm": True}),
+        ("renewal_action", {"vehicle": VEHICLE, "action": "skip", "expected_at": "sample", "confirm": True}),
         ("get_journal", {}),
         ("history_report", {"vehicle": VEHICLE}),
         ("preferences", {"vehicle": VEHICLE}),

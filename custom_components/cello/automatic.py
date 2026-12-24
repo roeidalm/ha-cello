@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from functools import lru_cache
+from hashlib import sha256
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from homeassistant.auth.models import User
 from homeassistant.components import persistent_notification
-from homeassistant.core import callback
+from homeassistant.core import CoreState, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.start import async_at_started
@@ -20,10 +23,11 @@ from homeassistant.util import slugify
 
 from .api import ISRAEL, CelloError, Parking
 from .hours import Window, valid_start, window
-from .preferences import SpendingBlocked
+from .preferences import SpendingBlocked, _has_storage
 
 if TYPE_CHECKING:
     from .coordinator import CelloCoordinator
+    from .fleet_auto import FleetAuto
 
 _LOGGER = logging.getLogger(__name__)
 ASK = timedelta(minutes=30)
@@ -33,6 +37,32 @@ DAY = timedelta(days=1)
 DASHBOARD = "/dashboard-cello/parking"
 PENDING = ("asking", "approved")
 NEXT = ("offer", "scheduled")
+STORE_ERRORS = (HomeAssistantError, OSError, ValueError, TypeError, KeyError, NotImplementedError)
+BAD_STORAGE = "לא ניתן לאמת את שמירת ההארכות או התזמונים. יש לבדוק את החניה ואת האחסון בשרת."
+
+
+class ApprovalStorageError(HomeAssistantError):
+    """A payment must never depend on an unverified write."""
+
+
+async def load_approvals(hass, store: Store) -> dict:
+    data = await store.async_load()
+    if data is None:
+        if await hass.async_add_executor_job(_has_storage, store.path):
+            raise ValueError
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+
+async def save_approvals(hass, store: Store, data: dict, previous: dict) -> None:
+    # Store can log a write failure without raising. Also reject a file lost or altered since load.
+    if hass.state is CoreState.stopping or (previous and await store.async_load() != previous):
+        raise ApprovalStorageError(BAD_STORAGE)
+    await store.async_save(data)
+    if hass.state is CoreState.stopping or await store.async_load() != data:
+        raise ApprovalStorageError(BAD_STORAGE)
 
 
 def _now() -> datetime:
@@ -60,17 +90,40 @@ def _price(p: Parking, rates: list[dict]) -> float | None:
     return next((r.get("HourPrice") for r in rates if r.get("ID") == p.tariff_id), None)
 
 
-class AutoParking:
-    """Keep one account's renewal decisions across restarts. Never request a stop."""
+def stop_pending(c: CelloCoordinator, vehicle: str) -> bool:
+    """An outstanding stop blocks only its own vehicle. Fail closed for an unknown target."""
+    pending = c.stop_request
+    return pending is not None and getattr(getattr(pending, "parking", None), "vehicle", vehicle) == vehicle
 
-    def __init__(self, coordinator: CelloCoordinator):
+
+def offer_pending(c: CelloCoordinator, vehicle: str) -> bool:
+    return c.has_offer(vehicle) if hasattr(type(c), "has_offer") else c.offer_active
+
+
+def vehicle_label(c: CelloCoordinator, car: str) -> str:
+    """Use the shortest distinguishing suffix for all cars known to this account."""
+    size = 3
+    while size < len(car) and any(v != car and v.endswith(car[-size:]) for v in c.vehicles):
+        size += 1
+    return f"רכב שמסתיים ב־{car[-size:]}" if size < len(car) else f"רכב {car}"
+
+
+class AutoParking:
+    """Keep one vehicle's renewal decisions across restarts. Never request a stop."""
+
+    def __init__(
+        self, coordinator: CelloCoordinator, *, vehicle: str | None = None, fleet: FleetAuto | None = None
+    ):
         self.c = coordinator
         self.hass = coordinator.hass
         self.entry = coordinator.entry
+        self._vehicle = vehicle
+        self._fleet = fleet
+        self._dispatch = fleet.dispatch if fleet else asyncio.Lock()
         self.state: dict = {}
         self._lock = asyncio.Lock()
         self._timer = None
-        self._started = False
+        self._started = fleet._started if fleet else False
         self._running = False
         self._veto = False
         self._disabling = False
@@ -82,6 +135,8 @@ class AutoParking:
 
     @property
     def status(self) -> str:
+        if self._fleet and self._fleet._failed and self.enabled:
+            return "blocked"
         return self.state.get("status", "off")
 
     @property
@@ -112,8 +167,10 @@ class AutoParking:
         return data
 
     async def load(self) -> None:
-        self._store = Store(self.hass, 1, f"cello.renewal.{self.entry.entry_id}", private=True)
-        self.state = await self._store.async_load() or {}
+        self._store = Store(
+            self.hass, 1, f"cello.renewal.{self.entry.entry_id}", private=True, atomic_writes=True
+        )
+        self.state = await load_approvals(self.hass, self._store)
 
     def setup(self) -> None:
         self.entry.async_on_unload(self.close)
@@ -148,9 +205,13 @@ class AutoParking:
                     if self._started and self.enabled:
                         await self.tick()
                 except (CelloError, HomeAssistantError, TimeoutError, OSError, ValueError, KeyError) as exc:
+                    if isinstance(exc, ApprovalStorageError):
+                        raise
                     _LOGGER.warning("Cello renewal check not completed (%s)", type(exc).__name__)
-                    if self.enabled and self.status != "blocked":
+                    if self._started and self.enabled and self.status != "blocked":
                         await self._block("הבדיקה האוטומטית נכשלה. יש לבדוק את מצב החניה מול Cello.")
+        except ApprovalStorageError:
+            self.close()
         finally:
             self._running = False
             self._arm()
@@ -185,23 +246,62 @@ class AutoParking:
         if state == self.state:
             return
         # A claimed operation must be durable before any request leaves HA.
-        await self._store.async_save(state)
-        self.state = state
+        if self._fleet:
+            await self._fleet.save(self._vehicle, state)
+        else:
+            await save_approvals(self.hass, self._store, state, self.state)
+            self.state = state
         self.c.async_update_listeners()
         self._arm()
 
     def _phones(self, owner: str) -> dict[str, str]:
-        phones = {}
-        for entry in self.hass.config_entries.async_entries("mobile_app"):
-            if not owner or entry.data.get("user_id") != owner or entry.disabled_by:
-                continue
-            name = entry.data.get("device_name")
-            if name and self.hass.services.has_service("notify", service := slugify(f"mobile_app_{name}")):
-                phones[entry.entry_id] = service
-        return phones
+        services = [
+            (entry, slugify("mobile_app_" + entry.data["device_name"]))
+            for entry in self.hass.config_entries.async_entries("mobile_app")
+            if not entry.disabled_by and entry.data.get("device_name")
+        ]
+        counts = Counter(service for _, service in services)
+        return {
+            entry.entry_id: service
+            for entry, service in services
+            if owner
+            and entry.data.get("user_id") == owner
+            and counts[service] == 1
+            and self.hass.services.has_service("notify", service)
+        }
+
+    async def phone_for(self, owner: str, expected: str | None = None) -> str:
+        """Resolve the assigned driver and device. Never silently retarget an existing approval."""
+        binding = None
+        if self._vehicle and (fleet := getattr(self.c, "fleet", None)):
+            binding = await fleet.check_owner(self._vehicle, owner)
+        phones = self._phones(owner)
+        if binding:
+            phone = binding["phone_id"]
+            if binding["user_id"] != owner or phones.get(phone) != binding["service"]:
+                raise ServiceValidationError("שיוך הטלפון לרכב אינו זמין.")
+        elif expected is not None:
+            phone = expected
+        elif len(phones) == 1:
+            phone = next(iter(phones))
+        else:
+            raise ServiceValidationError("יש לבחור טלפון לרכב או לחבר טלפון אחד למשתמש.")
+        if phone not in phones or (expected is not None and phone != expected):
+            raise ServiceValidationError("הטלפון שאישר את הפעולה אינו זמין לרכב זה.")
+        return phone
+
+    async def _require_admin(self, user_id: str) -> User | None:
+        if self._fleet:
+            user = await self.hass.auth.async_get_user(user_id)
+            if not user or not user.is_active or not user.is_admin:
+                raise ServiceValidationError("הארכה אוטומטית דורשת הרשאת מנהל פעילה.")
+            return user
+        return None
 
     def check_plan(self, owner: str, phone: str, vehicle: str, auto_extend: bool) -> None:
         """Do not move a standing renewal preference to a different owner, phone or car."""
+        if self._vehicle and vehicle != self._vehicle:
+            raise ServiceValidationError("הרכב בתזמון אינו תואם לרכב שנבחר.")
         if not owner or phone not in self._phones(owner) or type(auto_extend) is not bool:
             raise ServiceValidationError("יש לבחור טלפון מחובר לחשבון והעדפת הארכה.")
         if not self.enabled:
@@ -221,8 +321,9 @@ class AutoParking:
         guard: Callable[[Parking | None], bool],
     ) -> dict:
         """Serialize coordinator callbacks with binding an override to a verified session."""
-        async with self._lock:
+        async with self._lock, self._dispatch:
             vehicle = params["vehicle"]
+            await self.phone_for(owner, phone)
             self.check_plan(owner, phone, vehicle, auto_extend)
             same = vehicle == self.state.get("vehicle")
             if not self._started or (same and self.status in ("scheduled", "checking")):
@@ -336,18 +437,18 @@ class AutoParking:
 
     async def enable(self, user_id: str) -> None:
         async with self._lock:
+            if self._fleet and self._fleet._failed:
+                raise ApprovalStorageError(BAD_STORAGE)
+            await self._require_admin(user_id)
             if self.enabled:
+                self._check_owner(user_id)
                 return
-            phones = self._phones(user_id)
-            car = self.c.vehicle
-            if len(phones) != 1 or not car or car not in self.c.vehicles or not self.c.last_update_success:
-                raise ServiceValidationError(
-                    "Select a registered car and sign in with one connected mobile app"
-                )
+            car = self._vehicle or self.c.vehicle
+            if not car or car not in self.c.vehicles or not self.c.last_update_success:
+                raise ServiceValidationError("יש לבחור רכב רשום ולוודא שהחיבור ל־Cello תקין.")
+            phone = await self.phone_for(user_id)
             self._veto = self._disabling = False
-            await self._save(
-                {"vehicle": car, "owner": user_id, "phone": next(iter(phones)), "status": "monitoring"}
-            )
+            await self._save({"vehicle": car, "owner": user_id, "phone": phone, "status": "monitoring"})
             self.c.journal.record("auto_enabled")
         self.queue()
 
@@ -365,16 +466,31 @@ class AutoParking:
         if not user_id or user_id != self.state.get("owner"):
             raise ServiceValidationError("Use the Home Assistant account that enabled automatic renewal")
 
+    @property
+    def _tag(self) -> str:
+        tag = f"cello_auto_{self.entry.entry_id}"
+        if self._vehicle:
+            # Two vehicles can share their last three digits. Do not publish a plate in the tag.
+            tag += "_" + sha256(f"{tag}:{self._vehicle}".encode()).hexdigest()[:16]
+        return tag
+
     def _dismiss(self) -> None:
-        persistent_notification.async_dismiss(self.hass, f"cello_auto_{self.entry.entry_id}")
+        persistent_notification.async_dismiss(self.hass, self._tag)
 
     async def _notify(self, title: str, text: str, actions: dict | None = None) -> bool:
         """Only the enabling user's paired phone receives one-use action references."""
-        persistent_notification.async_create(self.hass, text, title, f"cello_auto_{self.entry.entry_id}")
+        suffix = vehicle_label(self.c, self.state["vehicle"])
+        location = self.state.get("location")
+        text = f"{suffix}{' · ' + location if location else ''}\n{text}"
+        persistent_notification.async_create(self.hass, text, title, self._tag)
+        try:
+            await self.phone_for(self.state["owner"], self.state["phone"])
+        except ServiceValidationError:
+            return False
         phone = self._phones(self.state["owner"]).get(self.state["phone"])
         if not phone:
             return False
-        extra = {"url": DASHBOARD, "tag": f"cello_auto_{self.entry.entry_id}"}
+        extra = {"url": DASHBOARD, "tag": self._tag}
         if actions:
             extra["actions"] = [
                 {"action": f"CELLO_{self.state['nonce']}_{k}", "title": v, "authenticationRequired": True}
@@ -416,7 +532,7 @@ class AutoParking:
             return
         try:
             await self.respond(action.rsplit("_", 1)[1], event.context.user_id, nonce)
-        except ServiceValidationError:
+        except (ApprovalStorageError, ServiceValidationError):
             return
 
     async def respond(self, choice: str, user_id: str, nonce: str | None = None) -> None:
@@ -433,6 +549,9 @@ class AutoParking:
             self._check_owner(user_id)
             if not expected or self.state.get("nonce") != expected:
                 raise ServiceValidationError("Parking has changed")
+            if choice in ("yes", "tomorrow"):
+                await self._require_admin(user_id)
+                await self.phone_for(user_id, self.state["phone"])
             if choice == "skip" and self.can_skip and _now() < self._time("ends"):
                 await self._save({**self.state, "status": "skipped", "nonce": None, "extends_at": None})
                 self.c.journal.record("auto_skipped")
@@ -554,7 +673,8 @@ class AutoParking:
             await self._save({**self.state, "status": "asking"})
             self.c.journal.record("auto_asking")
         if self.status in PENDING and now >= self._time("extends_at"):
-            await self._execute(p)
+            async with self._dispatch:
+                await self._execute(p)
 
     async def _begin(self, p: Parking, win: Window, rates: list[dict]) -> None:
         final = win.final or (win.closes and win.closes <= p.end + timedelta(seconds=59))
@@ -627,12 +747,15 @@ class AutoParking:
         elif now >= when + GRACE:
             await self._block("שעת ההפעלה חלפה. לא נשלחה הפעלה באיחור. יש לבדוק את החניה.")
         else:
-            await self._execute(None)
+            async with self._dispatch:
+                await self._execute(None)
 
     async def _execute(self, p: Parking | None) -> None:
         """Validate fresh location and hours. Consume the attempt before issuing a single POST."""
         s = self.state
         car, city, zone = s["vehicle"], s["city"], s["zone"]
+        user = await self._require_admin(s["owner"])
+        await self.phone_for(s["owner"], s["phone"])
         rates = await self.c.client.tariffs(city, zone)
         excluded = await self._calendar(_now().date())
         if p is None and car not in await self.c.client.vehicles():
@@ -645,9 +768,11 @@ class AutoParking:
                 self._veto
                 or self._disabling
                 or not self._started
-                or self.c.stop_request
-                or self.c.offer_active
-                or not self.hass.services.has_service("notify", self._phones(s["owner"]).get(s["phone"], ""))
+                or (user is not None and (not user.is_active or not user.is_admin))
+                or not self.c.last_update_success
+                or stop_pending(self.c, car)
+                or offer_pending(self.c, car)
+                or s["phone"] not in self._phones(s["owner"])
             ):
                 return False
             if p is None:
@@ -685,13 +810,17 @@ class AutoParking:
             params.update(city_id=city, zone_id=zone)
         try:
             result = await self.c.change(action, params, guard=permitted, user_id=s["owner"])
-            if not result.get("app_verified"):
+            if (
+                not result.get("verified")
+                or not result.get("app_verified")
+                or result.get("vehicle", car) != car
+            ):
                 raise HomeAssistantError("Unverified operation")
         except SpendingBlocked as err:
             await self._block(str(err))
             return
         except (CelloError, HomeAssistantError, TimeoutError):
-            if self.c.offer_active:
+            if offer_pending(self.c, car):
                 await self._block(
                     "Cello מבקשת אישור אישי נוסף. יש לפתוח את לוח החניה ולבדוק את התנאים בתוך 90 שניות."
                 )

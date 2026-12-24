@@ -595,6 +595,108 @@
           "name": "Name or address, 2 to 64 characters"
         }
       }
+    },
+    "fleet": {
+      "name": "My vehicles",
+      "description": "Show account vehicles, sessions, notification recipients and renewal preferences.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        }
+      }
+    },
+    "vehicle_preview": {
+      "name": "Review a vehicle change",
+      "description": "Preview adding, renaming or removing a vehicle in Cello.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "operation": {
+          "name": "Change"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "nickname": {
+          "name": "Nickname"
+        }
+      }
+    },
+    "vehicle_commit": {
+      "name": "Confirm a vehicle change",
+      "description": "Apply one reviewed change to Cello and verify the updated vehicle list.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "preview_id": {
+          "name": "One-time review ID"
+        },
+        "confirm": {
+          "name": "Confirm change"
+        }
+      }
+    },
+    "vehicle_settings": {
+      "name": "Vehicle settings",
+      "description": "Save your default vehicle or link a vehicle to an active administrator’s iPhone.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "default_vehicle": {
+          "name": "My default vehicle"
+        },
+        "phone_id": {
+          "name": "iPhone entry ID, empty to unlink"
+        },
+        "confirm": {
+          "name": "Confirm change"
+        }
+      }
+    },
+    "set_renewal": {
+      "name": "Automatic renewal by vehicle",
+      "description": "Enable or disable automatic paid parking renewal for one vehicle.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "enabled": {
+          "name": "Allow paid renewal without a response"
+        },
+        "confirm": {
+          "name": "Confirm change"
+        }
+      }
+    },
+    "renewal_action": {
+      "name": "Respond to a parking prompt",
+      "description": "Skip renewal, approve a morning start or cancel it for the specified vehicle.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "action": {
+          "name": "Action"
+        },
+        "confirm": {
+          "name": "Confirm change"
+        },
+        "expected_at": {
+          "name": "Reviewed action time (ISO 8601)"
+        }
+      }
     }
   }
 }

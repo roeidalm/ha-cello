@@ -27,6 +27,12 @@ LIMIT = 100
 STALE = timedelta(seconds=2 * POLL_SECONDS + 30)
 # Strict allowlist. Never persist an exception message, service arguments or identifiers.
 EVENTS = {
+    "vehicle_add": ("ok", "הוספת רכב אומתה ב־Cello"),
+    "vehicle_rename": ("ok", "שינוי כינוי אומת ב־Cello"),
+    "vehicle_delete": ("ok", "הסרת רכב אומתה ב־Cello"),
+    "vehicle_pending": ("info", "בקשה להוספת רכב ממתינה לאישור"),
+    "vehicle_unverified": ("warning", "שינוי ברשימת הרכבים לא אומת. יש לרענן לפני ניסיון נוסף"),
+    "auth_expired": ("error", "יש לחדש את הכניסה ל־Cello"),
     "stop_requested": ("info", "הוגשה בקשת סיום לאישור אישי"),
     "stop_cancelled": ("info", "בקשת הסיום בוטלה"),
     "stop_expired": ("warning", "תוקף בקשת הסיום פג"),
@@ -122,6 +128,7 @@ class Journal:
         self._sent: dict[str, bool] = {}
         self._recover_until: datetime | None = None
         self._closed = False
+        self.auth_issue = False
 
     async def load(self) -> None:
         self._store = Store(self.hass, 1, f"cello.journal.{self.entry.entry_id}", private=True)
@@ -132,6 +139,7 @@ class Journal:
             return
         if not isinstance(data, dict):
             return
+        self.auth_issue = data.get("auth_issue") is True
         self._last_ok = _parse(data.get("last_ok"))
         self._since = _parse(data.get("since"))
         self._until = _parse(data.get("until"))
@@ -167,6 +175,7 @@ class Journal:
             "events": [[at.isoformat(), event] for at, event in self._rows],
             "last_ok": _iso(self._last_ok),
             "since": _iso(self._since),
+            "auth_issue": self.auth_issue,
             "until": _iso(self._until),
             "routes": {key: end.isoformat() for key, end in self._routes.items()},
             "sent": self._sent.copy(),
@@ -210,9 +219,15 @@ class Journal:
             self._queued = False
 
     def _bindings(self) -> dict[str, tuple[str, str, str]]:
-        # Prefer the standing renewal owner when both features cover the same vehicle.
+        # An explicit binding takes precedence over automatic and detection preferences.
         bindings = {}
-        for profile in (self.c.auto.state, self.c.simulation.profile):
+        assigned = [dict(pair, vehicle=car) for car, pair in self.c.fleet.bindings.items()]
+        for profile in (
+            *assigned,
+            *self.c.auto.states,
+            self.c.simulation.profile,
+            *self.c.planner._plans.values(),
+        ):
             owner, phone, car = (profile.get(k) for k in ("owner", "phone", "vehicle"))
             if all(isinstance(v, str) and v for v in (owner, phone, car)) and car not in bindings:
                 bindings[car] = owner, phone, car
@@ -290,6 +305,9 @@ class Journal:
             if restored
             else "לא ניתן לאמת את מצב החניה. הארכה אוטומטית עלולה להיכשל. בדקו את החניה בהקדם."
         )
+        if not restored and self.auth_issue:
+            title = "Cello · נדרשת כניסה מחדש"
+            message = "יש לחדש את החיבור ל־Cello בהגדרות האינטגרציה ולבדוק חניות פעילות ותזמונים."
         try:
             async with asyncio.timeout(5):
                 await self.hass.services.async_call(
@@ -313,8 +331,8 @@ class Journal:
     async def watchdog(self, _now_event) -> None:
         await self.failed(silent=True)
 
-    async def failed(self, *, silent=False) -> None:
-        """Notify only while a known session is still within its last confirmed time."""
+    async def failed(self, *, silent=False, auth=False) -> None:
+        """Limit outage alerts to active cars. Expired credentials also affect future plans."""
         async with self._alerts:
             now = _now()
             if self._closed or (silent and (not self._last_ok or now - self._last_ok < STALE)):
@@ -329,9 +347,24 @@ class Journal:
                 self._dirty = True
                 if self._until and self._until > now:
                     self.record("offline")
-            for key, end in self._routes.items():
-                if key not in self._sent and end > now:
-                    await self._notify(key, False)
+            if auth and not self.auth_issue:
+                self.auth_issue = True
+                self._dirty = True
+                if not self._until or self._until <= now:
+                    self.record("auth_expired")
+                self._sent.clear()
+            if self.auth_issue:
+                # Also alert an idle driver before a future schedule fails. One push per phone.
+                bindings = self._bindings()
+                sent = {pair[:2] for k, pair in bindings.items() if k in self._sent}
+                for key, pair in bindings.items():
+                    if pair[:2] not in sent:
+                        await self._notify(key, False)
+                        sent.add(pair[:2])
+            else:
+                for key, end in self._routes.items():
+                    if key not in self._sent and end > now:
+                        await self._notify(key, False)
             await self._flush()
 
     async def connected(self, sessions: list[Parking]) -> None:
@@ -347,9 +380,10 @@ class Journal:
                 self._dirty = True
             self._last_ok = now
             if self._since:
-                if self._until and self._until > self._since:
+                if self.auth_issue or (self._until and self._until > self._since):
                     self.record("online")
                 self._since = None
+                self.auth_issue = False
                 self._sent = {key: True for key, delivered in self._sent.items() if delivered}
                 self._recover_until = now + timedelta(minutes=5) if self._sent else None
             self._until, self._routes = until, routes

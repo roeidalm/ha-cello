@@ -58,6 +58,8 @@ const field = (name, title, items, value) =>
   `<label>${title}<select name="${name}">${options(items, value)}</select></label>`;
 const summaryRow = (label, value) => `<div class="pair"><span>${label}</span><b>${value}</b></div>`;
 const locationId = (value) => value?.match(/\[(\d+)\]$/)?.[1] ?? "";
+const plate = (vehicle) => `<bdi class="plate" dir="ltr">${esc(vehicle)}</bdi>`;
+const carId = (vehicle) => `data-id="${esc(vehicle)}"`;
 function nextRate(p) {
   const weekday = new Date(dateAt(p.next_at) + "T12:00:00Z").getUTCDay();
   return p.rates.find((r) => r.weekday === weekday)?.price ?? p.price;
@@ -164,8 +166,11 @@ class CelloParkingCard extends HTMLElement {
       this.unavailablePlace = null;
       this.review = null;
       this.startData = null;
+      this.startSelection = this.offerCar = null;
       this.suggestion = null;
       this.extension = null;
+      this.stopId = this.stopCar = this.stopExpiry = null;
+      this.vehicleDraft = this.vehicleReview = this.renewalReview = this.morning = null;
       this.detectionCar = null;
       this.report = this.limits = this.favorites = this.pendingLimits = this.removingFavorite = null;
       this.account = null;
@@ -184,6 +189,7 @@ class CelloParkingCard extends HTMLElement {
     this.timer = setInterval(() => {
       this.paint();
       this.loadPlans();
+      if (!this.busy && !this.dialog.open) this.loadFleet(true);
     }, 60000);
     if (this.ha) this.loadPlans();
   }
@@ -202,7 +208,10 @@ class CelloParkingCard extends HTMLElement {
       this.hash = change;
       this.paint();
     }
-    if (first) this.loadPlans();
+    if (first) {
+      this.loadPlans();
+      this.loadFleet(true);
+    }
   }
   state(id) {
     return this.ha.states[id]?.state;
@@ -222,6 +231,20 @@ class CelloParkingCard extends HTMLElement {
   get vehicles() {
     return this.attrs("select.cello_vehicle").options || [];
   }
+  get sessions() {
+    return this.attrs("sensor.cello_active_sessions").sessions || [];
+  }
+  get selectedReady() {
+    const current = this.attrs("binary_sensor.cello_parking_active");
+    return (
+      ok(this.vehicle) &&
+      ok(this.state("binary_sensor.cello_parking_active")) &&
+      current.vehicle === this.vehicle &&
+      (this.active
+        ? this.sessions.some((s) => s.vehicle === this.vehicle && s.session_id === this.session)
+        : !this.sessions.some((s) => s.vehicle === this.vehicle))
+    );
+  }
   get active() {
     return this.state("binary_sensor.cello_parking_active") === "on";
   }
@@ -229,10 +252,31 @@ class CelloParkingCard extends HTMLElement {
     return this.attrs("binary_sensor.cello_parking_active").session_id;
   }
   get autoOn() {
-    return this.state("switch.cello_auto_extend") === "on";
+    return this.auto.enabled === true;
+  }
+  profile(vehicle) {
+    const all = this.attrs("sensor.cello_auto_status");
+    if (all.profiles) return all.profiles[vehicle] || { enabled: false, status: "off" };
+    if (vehicle !== this.vehicle) return {};
+    return {
+      ...all,
+      status: this.sensor("auto_status"),
+      enabled: this.state("switch.cello_auto_extend") === "on",
+    };
   }
   get auto() {
-    return this.attrs("sensor.cello_auto_status");
+    return this.profile(this.vehicle);
+  }
+  get pendingAction() {
+    return this.available("review_offer") || this.state("binary_sensor.cello_stop_pending") === "on";
+  }
+  async selectCar(vehicle) {
+    if (!ok(vehicle) || !this.vehicles.includes(vehicle))
+      throw Error("רשימת הרכבים השתנתה. יש לרענן את הלוח.");
+    if (vehicle !== this.vehicle) {
+      if (this.pendingAction) throw Error("יש להשלים או לבטל את בקשת האישור לפני מעבר לרכב אחר.");
+      await this.service("select_option", { entity_id: "select.cello_vehicle", option: vehicle }, "select");
+    }
   }
   async service(service, data = {}, domain = "cello", response = false) {
     const msg = { type: "call_service", domain, service, service_data: data };
@@ -315,16 +359,14 @@ class CelloParkingCard extends HTMLElement {
     }[status];
     const date = fmt(now, { weekday: "long", day: "numeric", month: "long" });
     const focus = this.root.activeElement;
-    if (focus?.tagName === "SELECT" && !this.dialog.open && !this.busy && focus.matches(":focus-visible"))
-      return;
     this.page.innerHTML = `<header><div><p class="date">${date}</p><h1>החניה שלי</h1></div>
-      <div class="tools"><label class="vehicle">${icon("car-outline")}<select aria-label="רכב לביצוע פעולות" name="selected">
-      ${options([...(ok(vehicle) ? [] : [["", "בחירת רכב"]]), ...this.vehicles.map((v) => [v, v])], vehicle)}</select></label>
+      <div class="tools">${btn("fleet", `<span>${ok(vehicle) ? plate(vehicle) + "<small>ניהול רכבים</small>" : "הרכבים שלי"}</span>${icon("chevron-down")}`, "car-outline", "vehicle", 'aria-haspopup="dialog"')}
       ${btn("refresh", "", "refresh", "square", 'aria-label="רענון" title="רענון"')}</div></header>
+      ${this.activeCars()}
       <div class="grid">
         <div class="column">
           <section class="live">${this.live()}
-            ${verification ? `<p class="check ${status === "unverified" ? "warn" : ""}">${icon(status === "verified" ? "check-decagram-outline" : "information-outline")}${verification}${last.checked_at ? " · " + clock(last.checked_at) : ""}</p>` : ""}
+            ${verification && (!last.vehicle || last.vehicle === vehicle) ? `<p class="check ${status === "unverified" ? "warn" : ""}">${icon(status === "verified" ? "check-decagram-outline" : "information-outline")}${verification}${last.checked_at ? " · " + clock(last.checked_at) : ""}</p>` : ""}
             ${btn("journal", "יומן פעולות וחיבור" + icon("chevron-left"), "history", "flat log-link")}
           </section>
           <section>${this.renewal()}</section>
@@ -340,7 +382,9 @@ class CelloParkingCard extends HTMLElement {
         </div>
       </div>`;
     if (focus && !this.dialog.open && focus.dataset.do)
-      this.page.querySelector('[data-do="' + focus.dataset.do + '"]')?.focus({ preventScroll: true });
+      Array.from(this.page.querySelectorAll("[data-do]"))
+        .find((el) => el.dataset.do === focus.dataset.do && el.dataset.id === focus.dataset.id)
+        ?.focus({ preventScroll: true });
   }
   planOn(date, vehicle = this.vehicle) {
     if (!this.plansReady || this.listError || !ok(vehicle)) return null;
@@ -369,7 +413,7 @@ class CelloParkingCard extends HTMLElement {
         `data-id="${esc(saved.plan.plan_id)}"`,
       );
     // A pending or approved end-of-day action already has its own controls below.
-    if (morning && ["offer", "scheduled"].includes(this.sensor("auto_status"))) return "";
+    if (morning && ["offer", "scheduled"].includes(auto.status)) return "";
     if (active && morning && Date.parse(auto.tomorrow_at) > Date.now())
       return btn(
         "tomorrow",
@@ -384,10 +428,18 @@ class CelloParkingCard extends HTMLElement {
     const end = s("parking_ends"),
       start = s("parking_starts");
     const active = this.active && ok(start) && ok(end);
-    const ready =
-      ok(this.state("binary_sensor.cello_parking_active")) && ok(this.vehicle) && (!this.active || active);
-    const placeName = place(s("active_location"));
-    const tariff = this.attrs("sensor.cello_tariff").active_rate;
+    const ready = this.selectedReady && (!this.active || active);
+    if (!ready)
+      return (
+        heading(
+          "car-outline",
+          ok(this.vehicle) ? "מצב החניה אינו זמין" : "בחירת רכב",
+          ok(this.vehicle) ? "בדקו את החיבור ל־Cello." : "בחרו רכב כדי לצפות בחניות ולנהל תזמונים.",
+        ) + btn("fleet", "הרכבים שלי", "car-multiple", "flat")
+      );
+    const session = this.sessions.find((s) => s.vehicle === this.vehicle);
+    const placeName = place(session?.location || s("active_location"));
+    const tariff = session?.hourly_rate ?? this.attrs("sensor.cello_tariff").active_rate?.HourPrice;
     const close =
       this.attrs("binary_sensor.cello_parking_active").paid_until ||
       (this.auto.vehicle_suffix === this.vehicle?.slice(-3) ? this.auto.closes_at : null);
@@ -402,12 +454,8 @@ class CelloParkingCard extends HTMLElement {
       : 0;
     let main = heading(
       "parking",
-      active ? "חניה פעילה" : ready ? "אין חניה פעילה" : "מצב החניה אינו זמין",
-      active
-        ? esc(placeName)
-        : ready
-          ? "בחרו מיקום לבדיקת שעות התשלום."
-          : "בחרו רכב ובדקו את החיבור ל־Cello.",
+      active ? "חניה פעילה" : this.sessions.length ? "אין חניה פעילה לרכב זה" : "אין חניה פעילה",
+      active ? esc(placeName) : "בחרו מיקום לבדיקת שעות התשלום.",
       active ? `<span class="badge">${icon("clock-outline")} עד ${clock(end)}</span>` : "",
     );
     if (active) {
@@ -417,8 +465,15 @@ class CelloParkingCard extends HTMLElement {
         <div><small>עלות עד עכשיו</small><strong>${amount(s("current_cost"))}</strong></div>
       </div><div class="track" role="progressbar" aria-label="זמן חניה שחלף" aria-valuenow="${Math.round(progress)}"><i style="width:${progress}%"></i></div>
       <div class="timeline"><span>${clock(start)}</span><span>${duration(s("current_duration"))} חלפו</span><span>${clock(end)}</span></div>
-      <div class="note">${tariff ? `<span>${amount(tariff.HourPrice)} לשעה</span>` : ""}<span>צפי עד הסיום ${amount(s("parking_amount"))}</span></div>`;
+      <div class="note">${ok(tariff) ? `<span>${amount(tariff)} לשעה</span>` : ""}<span>צפי עד הסיום ${amount(s("parking_amount"))}</span></div>`;
     }
+    if (this.otherOwner(this.vehicle))
+      return main + '<p class="note">הרכב משויך למשתמש אחר. ניהול החניה זמין למשתמש המשויך.</p>';
+    if (
+      (offer && this.attrs("sensor.cello_last_verification").vehicle !== this.vehicle) ||
+      (pending && this.attrs("binary_sensor.cello_stop_pending").vehicle !== this.vehicle)
+    )
+      return main + '<p class="notice">בקשה לרכב אחר ממתינה לאישור. יש לרענן את הלוח.</p>';
     if (offer)
       return (
         main +
@@ -429,7 +484,6 @@ class CelloParkingCard extends HTMLElement {
         main +
         `<div class="actions">${btn("reviewStop", "בדיקת בקשת הסיום", "shield-check-outline", "danger")}${btn("cancelStop", "ביטול הבקשה")}</div>`
       );
-    if (!ready) return main;
     const primary = active ? "" : btn("start", "הפעלת חניה", "play", "primary");
     const secondary = this.nextControl(active, canExtend);
     const stop = active ? btn("stop", "סיום חניה", "stop-circle-outline", "danger") : "";
@@ -438,13 +492,328 @@ class CelloParkingCard extends HTMLElement {
   costs() {
     const s = (k) => this.sensor(k);
     const settled = this.attrs("sensor.cello_settled_today");
+    if (!this.selectedReady) return heading("cash-clock", "היום עד כה", "אין נתונים זמינים לרכב.");
     return (
-      heading("cash-clock", "היום עד כה", "כולל אומדן החניה הפעילה") +
+      heading(
+        "cash-clock",
+        "היום עד כה",
+        this.vehicleTitle(this.vehicle) + (this.active ? " · כולל אומדן החניה הפעילה" : ""),
+      ) +
       `<div class="totals"><b>${amount(s("today_cost"))}</b><span>${duration(s("today_duration"))}</span></div>` +
       summaryRow("חניה נוכחית", duration(s("current_duration")) + " · " + amount(s("current_cost"))) +
       summaryRow("חויב בפועל", duration(settled.seconds) + " · " + amount(s("settled_today"))) +
       `<div class="actions ledger">${btn("reportMonth", "הוצאות וחניות", "chart-bar", "soft")}${btn("limits", "מגבלות הוצאה", "wallet-outline")}</div>`
     );
+  }
+  car(vehicle) {
+    return this.fleetData?.cars.find((c) => c.vehicle === vehicle);
+  }
+  otherOwner(vehicle) {
+    const assigned = this.car(vehicle)?.assigned_user;
+    return assigned && assigned !== this.fleetData.user_id;
+  }
+  vehicleTitle(vehicle) {
+    const name = this.car(vehicle)?.nickname;
+    return (name ? `<bdi>${esc(name)}</bdi> · ` : "") + plate(vehicle);
+  }
+  activeCars() {
+    const selected = this.vehicle;
+    const preferred = this.fleetData?.default_vehicle;
+    const rows = this.sessions.filter((s) => this.vehicles.includes(s.vehicle));
+    const extra = [];
+    if (this.attrs("sensor.cello_auto_status").auth_issue ?? this.fleetData?.auth_issue)
+      extra.push(
+        '<p class="notice">יש להתחבר מחדש ל־Cello בהגדרות השילוב עם קוד SMS. עד לחידוש החיבור יש לבדוק את החניות באפליקציה.</p>',
+      );
+    if (rows.some((s) => s.vehicle !== selected) && ok(this.sensor("active_sessions"))) {
+      const items = rows.map((s) => {
+        const chosen = s.vehicle === selected;
+        const auto = this.profile(s.vehicle);
+        const warning =
+          s.minutes_remaining <= +(this.attrs("binary_sensor.cello_expiring_soon").warning_minutes ?? 15);
+        const location = place(s.location || s.zone);
+        const renewal = auto.plan_auto_extend ?? auto.enabled;
+        return btn(
+          "chooseCar",
+          `<span>${this.vehicleTitle(s.vehicle)}<small>${esc(location)}</small></span>
+          <span class="until${warning ? " soon" : ""}">עד ${clock(s.ends)}<small>${renewal ? "עם הארכה" : "ללא הארכה"}</small></span>`,
+          chosen ? "check-circle" : "parking",
+          "session",
+          `${carId(s.vehicle)} aria-pressed="${chosen}"`,
+        );
+      });
+      extra.push(`<nav aria-label="בחירת חניה פעילה">${items.join("")}</nav>`);
+    }
+    if (
+      preferred &&
+      preferred !== selected &&
+      this.vehicles.includes(preferred) &&
+      !this.pendingAction &&
+      !rows.some((s) => s.vehicle === preferred)
+    )
+      extra.push(
+        btn(
+          "chooseCar",
+          "מעבר לרכב הקבוע שלי · " + this.vehicleTitle(preferred),
+          "star-outline",
+          "flat",
+          carId(preferred),
+        ),
+      );
+    return extra.length ? `<div class="other-cars">${extra.join("")}</div>` : "";
+  }
+  async loadFleet(silent = false) {
+    const request = (this.fleetRequest = {});
+    if (!silent) this.show("הרכבים שלי", '<p role="status">בודק את רשימת הרכבים…</p>');
+    try {
+      const data = await this.read("fleet");
+      if (request !== this.fleetRequest) return;
+      this.fleetData = data;
+    } catch (err) {
+      if (request !== this.fleetRequest) return;
+      this.fleetData = null;
+      if (!silent)
+        return this.drawFleet(err.message || "ניהול הרכבים אינו זמין. יש לבדוק את החיבור ואת הרשאות המנהל.");
+    }
+    if (silent) this.paint();
+    else if (this.dialog.open) this.drawFleet();
+  }
+  drawFleet(error) {
+    const fleet = this.fleetData;
+    const rows = this.vehicles.map((vehicle) => {
+      const car = this.car(vehicle);
+      const selected = vehicle === this.vehicle;
+      const session = this.sessions.find((s) => s.vehicle === vehicle);
+      const auto = this.profile(vehicle);
+      const plans = this.plans.filter((p) => p.vehicle === vehicle);
+      const description = [
+        session && "חניה עד " + clock(session.ends),
+        (auto.plan_auto_extend ?? auto.enabled) && "הארכה אוטומטית",
+        this.plansReady &&
+          !this.listError &&
+          plans.length &&
+          (plans.length === 1 ? "תזמון אחד" : plans.length + " תזמונים"),
+        fleet?.default_vehicle === vehicle && "הרכב הקבוע שלי",
+        this.otherOwner(vehicle) && "משויך למשתמש אחר",
+        car?.totals?.today_seconds > 0 &&
+          "היום " + duration(car.totals.today_seconds) + " · " + amount(car.totals.today_estimate),
+      ].filter(Boolean);
+      const select = btn(
+        "chooseCar",
+        `<span>${this.vehicleTitle(vehicle)}<small>${description.join(" · ") || (selected ? "מוצג בלוח" : "מעבר לרכב")}</small></span>`,
+        selected ? "check-circle" : "car-outline",
+        "flat",
+        `${carId(vehicle)} aria-pressed="${selected}"`,
+      );
+      const manage = car
+        ? btn(
+            "manageCar",
+            "",
+            "cog-outline",
+            "square",
+            `${carId(vehicle)} aria-label="ניהול רכב ${esc(vehicle)}"`,
+          )
+        : "";
+      return `<div class="car-row">${select}${manage}</div>`;
+    });
+    const pending = (fleet?.pending || []).map((car) =>
+      summaryRow(plate(car.vehicle) + " " + esc(car.nickname), "ממתין לאישור Cello"),
+    );
+    this.show(
+      "הרכבים שלי",
+      (error ? `<p class="notice">${esc(error)}</p>` : "") +
+        (fleet?.auth_issue ? '<p class="notice">נדרשת כניסה מחדש בהגדרות Cello עם קוד SMS.</p>' : "") +
+        (rows.length
+          ? "<p>בחירת רכב תעדכן את הלוח לכל המשתמשים בבית.</p>" + rows.join("")
+          : "<p>אין רכבים זמינים לבחירה.</p>") +
+        (pending.length ? "<h3>בקשות בהמתנה</h3>" + pending.join("") : ""),
+      btn("refreshFleet", "רענון", "refresh") +
+        (fleet && !fleet.auth_issue ? btn("addCar", "הוספת רכב", "plus", "primary") : ""),
+    );
+  }
+  phoneLabel(phone) {
+    return [phone.user_name, phone.phone_name].filter(Boolean).join(" · ");
+  }
+  manageCar(vehicle) {
+    const car = this.car(vehicle);
+    if (!car || !this.vehicles.includes(vehicle)) throw Error("הרכב אינו זמין. פתחו את רשימת הרכבים מחדש.");
+    const { phones, default_vehicle, auth_issue } = this.fleetData;
+    const active = this.parked(vehicle);
+    const enabled = this.profile(vehicle).enabled === true;
+    const unavailable = car.phone_id && !phones.some((phone) => phone.phone_id === car.phone_id);
+    const phoneOptions = [
+      ["", "ללא שיוך"],
+      ...(unavailable ? [[car.phone_id, "הטלפון המשויך אינו זמין"]] : []),
+      ...phones.map((phone) => [phone.phone_id, this.phoneLabel(phone)]),
+    ];
+    this.vehicleDraft = {
+      vehicle,
+      selected: this.vehicle,
+      phone_id: car.phone_id || "",
+      preferred: default_vehicle,
+    };
+    const mayDelete = car.removable && !active && !enabled && !auth_issue && !this.otherOwner(vehicle);
+    const reason = active ? "הרכב בחניה פעילה." : enabled ? "ההארכה האוטומטית פועלת לרכב." : car.reason;
+    const actions = btn("fleetBack", "חזרה") + btn("reviewSettings", "בדיקת השינויים", "check", "primary");
+    this.show(
+      "ניהול רכב",
+      `<div class="car-row"><span>${this.vehicleTitle(vehicle)}</span>${auth_issue || this.otherOwner(vehicle) ? "" : btn("renameCar", "עריכת כינוי", "pencil-outline", "flat", carId(vehicle))}</div>
+      <h3>בבית החכם</h3>
+      <label class="line"><input name="preferred" type="checkbox" ${default_vehicle === vehicle ? "checked" : ""}>הרכב הקבוע שלי</label>
+      ${field("phone", "משתמש וטלפון להתראות", phoneOptions, car.phone_id || "")}
+      ${active ? "<p>אפשר לשנות את השיוך בסיום החניה.</p>" : "<p>אם כבר נקבעו הארכה, זיהוי או תזמונים לרכב, יש לבחור את האייפון שמשמש אותם.</p>"}
+      ${!phones.length ? "<p>לא נמצא טלפון מחובר עם הרשאת התראות.</p>" : ""}
+      <h3>בחשבון Cello</h3>
+      ${mayDelete ? btn("deleteCar", "הסרה מהחשבון", "trash-can-outline", "flat danger", carId(vehicle)) : `<p>לא ניתן להסיר את הרכב כרגע. ${esc(reason)}</p>`}`,
+      actions,
+    );
+    if (active || (this.otherOwner(vehicle) && !unavailable))
+      this.sheet.querySelector("[name=phone]").disabled = true;
+  }
+  reviewSettings() {
+    const draft = this.vehicleDraft;
+    if (!draft || draft.selected !== this.vehicle) throw Error("בחירת הרכב השתנתה. פתחו את ההגדרות מחדש.");
+    const { vehicle } = draft;
+    const phoneId = this.sheet.querySelector("[name=phone]").value;
+    const preferred = this.sheet.querySelector("[name=preferred]").checked;
+    const data = { vehicle };
+    let changes = "";
+    if (preferred !== (draft.preferred === vehicle)) {
+      data.default_vehicle = preferred;
+      changes += summaryRow("הרכב הקבוע שלי", preferred ? plate(vehicle) : "ביטול הבחירה");
+    }
+    if (phoneId !== draft.phone_id) {
+      const phone = this.fleetData.phones.find((p) => p.phone_id === phoneId);
+      if (phoneId && !phone) throw Error("הטלפון אינו זמין. יש לרענן את הרשימה.");
+      data.phone_id = phoneId;
+      changes +=
+        summaryRow("משתמש וטלפון", phone ? esc(this.phoneLabel(phone)) : "הסרת שיוך") +
+        (phone
+          ? "<p>רק המשתמש המשויך יוכל לנהל את החניה לרכב זה.</p>"
+          : "<p>הגבלת הניהול למשתמש המשויך תוסר.</p>");
+    }
+    if (!changes) throw Error("לא נעשו שינויים בהגדרות הרכב.");
+    this.vehicleReview = { data, draft };
+    this.confirm(
+      "אישור הגדרות רכב",
+      summaryRow("רכב", this.vehicleTitle(vehicle)) +
+        changes +
+        '<p class="explain">ההגדרות יישמרו בבית החכם. החניות הקיימות לא ישתנו.</p>',
+      "saveSettings",
+      "שמירת הגדרות",
+      "primary",
+      "settingsBack",
+    );
+  }
+  async saveSettings() {
+    const review = this.vehicleReview;
+    this.vehicleReview = null;
+    if (!review || review.draft.selected !== this.vehicle)
+      throw Error("בחירת הרכב השתנתה. יש לבדוק את ההגדרות מחדש.");
+    const { data, draft } = review;
+    const current = await this.read("fleet");
+    const car = current.cars.find((c) => c.vehicle === data.vehicle);
+    if (
+      !car ||
+      this.vehicle !== draft.selected ||
+      current.default_vehicle !== draft.preferred ||
+      (car.phone_id || "") !== draft.phone_id ||
+      !this.dialog.open
+    )
+      throw Error("הגדרות הרכב השתנו. יש לפתוח את הרשימה מחדש.");
+    const result = await this.read("vehicle_settings", { ...data, confirm: true });
+    if (!result?.verified || result.vehicle !== data.vehicle)
+      throw Error("לא ניתן לאמת את שמירת ההגדרות. בדקו את פרטי הרכב.");
+    await this.loadFleet();
+  }
+  editCar(vehicle) {
+    const car = this.car(vehicle);
+    if (vehicle && !car) throw Error("הרכב אינו זמין. יש לרענן את הרשימה.");
+    this.vehicleDraft = { vehicle, selected: this.vehicle, nickname: car?.nickname || "" };
+    this.drawCarForm();
+  }
+  drawCarForm() {
+    const { vehicle, number, nickname } = this.vehicleDraft;
+    const add = !vehicle;
+    this.show(
+      add ? "הוספת רכב ל־Cello" : "עריכת כינוי ב־Cello",
+      (add
+        ? `<label>מספר רישוי<input name="plate" dir="ltr" inputmode="numeric" autocomplete="off" maxlength="12" value="${esc(number)}" placeholder="5–8 ספרות" required></label>`
+        : summaryRow("מספר רישוי", plate(vehicle))) +
+        `<label>כינוי הרכב<input name="nickname" dir="auto" autocomplete="off" maxlength="32" value="${esc(nickname)}"></label>
+      <p>בשלב הבא יוצגו הפרטים לאישור לפני שליחה ל־Cello.</p>`,
+      btn(add ? "fleetBack" : "settingsBack", "חזרה") + btn("reviewCar", "בדיקת פרטים", "check", "primary"),
+    );
+  }
+  async reviewCar(remove) {
+    const draft = this.vehicleDraft;
+    if (!draft || draft.selected !== this.vehicle) throw Error("בחירת הרכב השתנתה. יש לפתוח את הרשימה מחדש.");
+    const operation = remove ? "delete" : draft.vehicle ? "rename" : "add";
+    const vehicle = draft.vehicle || this.sheet.querySelector("[name=plate]").value.replace(/[- ]/g, "");
+    const car = this.car(vehicle);
+    const data = { operation, vehicle };
+    if (operation === "add") {
+      if (!/^\d{5,8}$/.test(vehicle)) throw Error("יש להזין מספר רישוי בן 5 עד 8 ספרות.");
+      if (car || this.fleetData.pending?.some((p) => p.vehicle === vehicle))
+        throw Error("הרכב כבר רשום בחשבון או ממתין לאישור.");
+      draft.number = vehicle;
+    } else if (!car) throw Error("הרכב לא נמצא בחשבון. יש לרענן את הרשימה.");
+    if (remove) {
+      if (!car.removable || this.parked(vehicle) || this.profile(vehicle).enabled)
+        throw Error("לא ניתן להסיר את הרכב כרגע. יש לבדוק את החניות ואת ההארכה האוטומטית.");
+    } else {
+      draft.nickname = data.nickname = this.sheet.querySelector("[name=nickname]").value.trim();
+      if (data.nickname.length > 32) throw Error("הכינוי מוגבל ל־32 תווים.");
+      if (car && data.nickname === (car.nickname || "")) throw Error("כינוי הרכב לא השתנה.");
+    }
+    const response = await this.read("vehicle_preview", data);
+    if (!this.dialog.open || draft !== this.vehicleDraft) return;
+    if (
+      !response?.preview_id ||
+      response.vehicle !== vehicle ||
+      response.operation !== operation ||
+      draft.selected !== this.vehicle
+    )
+      throw Error("פרטי הרכב השתנו. יש לרענן ולבדוק מחדש.");
+    this.vehicleReview = { ...response, selected: draft.selected };
+    this.confirm(
+      { add: "אישור הוספת רכב", rename: "אישור שינוי כינוי", delete: "הסרת רכב מ־Cello" }[operation],
+      summaryRow("מספר רישוי", plate(vehicle)) +
+        (operation === "rename" ? summaryRow("כינוי נוכחי", esc(car.nickname || "ללא כינוי")) : "") +
+        summaryRow(
+          operation === "rename" ? "כינוי חדש" : "כינוי",
+          esc((remove ? car.nickname : response.nickname) || "ללא כינוי"),
+        ) +
+        (remove
+          ? '<p class="notice">הרכב יוסר מחשבון Cello לכל המשתמשים. להסרה יש להזין שוב את מספר הרישוי.</p><label>אימות מספר רישוי<input name="verifyPlate" dir="ltr" inputmode="numeric" autocomplete="off" maxlength="12" required></label>'
+          : "") +
+        (response.message ? `<p class="explain">${esc(response.message)}</p>` : ""),
+      "saveCar",
+      { add: "הוספה ל־Cello", rename: "שמירת כינוי ב־Cello", delete: "הסרה מ־Cello" }[operation],
+      remove ? "danger" : "primary",
+      remove ? "settingsBack" : "carBack",
+    );
+  }
+  async saveCar() {
+    const review = this.vehicleReview;
+    if (!review?.preview_id || review.selected !== this.vehicle)
+      throw Error("בחירת הרכב השתנתה. יש לפתוח את הרשימה מחדש.");
+    if (review.operation === "delete") {
+      if (this.parked(review.vehicle) || this.profile(review.vehicle).enabled)
+        throw Error("מצב הרכב השתנה. יש לרענן את הרשימה.");
+      if (this.sheet.querySelector("[name=verifyPlate]").value.replace(/[- ]/g, "") !== review.vehicle)
+        throw Error("מספר הרישוי אינו תואם לרכב שמיועד להסרה.");
+    }
+    this.vehicleReview = null;
+    const result = await this.read("vehicle_commit", { preview_id: review.preview_id, confirm: true });
+    if (result?.vehicle !== review.vehicle || (!result?.verified && !result?.pending))
+      throw Error(result?.message || "לא ניתן לאמת את הפעולה. בדקו את רשימת הרכבים ב־Cello.");
+    this.show(
+      result.pending ? "הבקשה ממתינה לאישור" : "השינוי אומת מול Cello",
+      summaryRow("מספר רישוי", plate(review.vehicle)) + `<p class="explain">${esc(result.message)}</p>`,
+      btn("fleet", "הרכבים שלי", "car-multiple", "primary"),
+    );
+    await this.loadFleet(true);
   }
   async journal() {
     const title = "יומן פעולות וחיבור";
@@ -529,7 +898,7 @@ class CelloParkingCard extends HTMLElement {
     else if (!filtering && result) {
       const { total, rows } = result;
       body += `<div class="expense-summary">
-        <p>רכב ···${esc(vehicle.slice(-3))} · <bdi>${shortDate(start)}–${shortDate(end)}</bdi> · לפי יום סיום החניה</p>
+        <p>${this.vehicleTitle(vehicle)} · <bdi>${shortDate(start)}–${shortDate(end)}</bdi> · לפי יום סיום החניה</p>
         <div class="totals"><b>${amount(total.amount)}</b><span>${duration(total.seconds)}</span></div>
         <p>חיובי כחול־לבן לפי הדוח של Cello. חניה פעילה אינה נכללת.</p>
       </div>`;
@@ -572,7 +941,7 @@ class CelloParkingCard extends HTMLElement {
       `<label>${text} (₪)<input type="text" dir="ltr" inputmode="decimal" autocomplete="off" name="${key}" value="${esc(val)}"></label>`;
     this.show(
       "מגבלות הוצאה",
-      `<p>חניה בכחול־לבן · רכב ···${esc(vehicle.slice(-3))}</p>
+      `<p>חניה בכחול־לבן · ${this.vehicleTitle(vehicle)}</p>
       <div class="row caps">${input("dailyCap", "ליום", daily)}${input("monthlyCap", "לחודש", monthly)}</div>
       <p>להסרת מגבלה הזינו 0 בשדה המתאים.</p>
       <p class="explain">לפני הפעלה או הארכה דרך הבית החכם נבדק הצפי למלוא החיוב. אם הוא יחרוג מהמגבלה או שלא ניתן לחשב אותו, הפעולה תיחסם. זה חל גם על תזמונים והארכות אוטומטיות.</p>
@@ -672,7 +1041,7 @@ class CelloParkingCard extends HTMLElement {
         ${btn("accountMonth", "הצגה", "calendar-search", "soft")}</div>`;
     if (loading) body += '<p class="note" role="status">טוען את נתוני החשבון…</p>';
     else if (result) {
-      body += `<p class="expense-date">${fmt(month + "-01", { month: "long", year: "numeric" })}${tab === "docs" ? " · כל החשבון" : " · רכב ···" + esc(vehicle.slice(-3))}</p>`;
+      body += `<p class="expense-date">${fmt(month + "-01", { month: "long", year: "numeric" })}${tab === "docs" ? " · כל החשבון" : " · " + this.vehicleTitle(vehicle)}</p>`;
       if (tab === "docs") body += this.documentList(result, month);
       else if (tab === "lots") {
         body +=
@@ -766,7 +1135,7 @@ class CelloParkingCard extends HTMLElement {
   }
   renewal() {
     const a = this.auto,
-      state = this.sensor("auto_status"),
+      state = a.status,
       on = this.autoOn;
     const close = a.closes_at;
     const superseded =
@@ -787,25 +1156,25 @@ class CelloParkingCard extends HTMLElement {
         offer: superseded ? "כבר קיים תזמון לרכב" : "הרכב עדיין חונה באותו מקום?",
         scheduled: a.tomorrow_at ? "נקבעה הפעלה ל" + momentLabel(a.tomorrow_at) : "נקבעה הפעלה",
       }[state] || "המצב אינו זמין";
+    const locked = this.otherOwner(this.vehicle);
     const control = btn(
       "switch",
       "<i></i>",
       "",
       "toggle",
-      `role="switch" aria-label="הארכה אוטומטית" aria-checked="${on}" ${ok(this.state("switch.cello_auto_extend")) ? "" : "disabled"}`,
+      `role="switch" aria-label="הארכה אוטומטית לרכב ${esc(this.vehicle)}" aria-checked="${on}" ${carId(this.vehicle)} ${ok(this.vehicle) && !locked && ok(this.state("switch.cello_auto_extend")) ? "" : "disabled"}`,
     );
     let out = heading(
       "autorenew",
       "הארכה אוטומטית",
-      (a.plan_auto_extend === true
-        ? "לחניה זו בלבד · "
-        : on && a.vehicle_suffix
-          ? "רכב ···" + esc(a.vehicle_suffix) + " · "
-          : "") + info,
+      (ok(this.vehicle) ? this.vehicleTitle(this.vehicle) + " · " : "") +
+        (a.plan_auto_extend === true ? "לחניה זו בלבד · " : "") +
+        info,
       control,
     );
+    if (locked) return out;
     if (state === "scheduled" || (state === "offer" && this.plansReady && !this.listError && !superseded)) {
-      out += `<p class="note">${esc(place(a.location))} · ${when(a.tomorrow_at)} · ${amount(a.tomorrow_price)} לשעה</p><div class="actions">${state === "offer" ? btn("approveTomorrow", "תזמון ל" + (a.tomorrow_at ? relative(a.tomorrow_at) : "בוקר"), "calendar-check", "primary") : ""}${btn("cancelTomorrow", state === "offer" ? "לא לתזמן" : "ביטול התזמון")}</div>`;
+      out += `<p class="note">${esc(place(a.location))} · ${when(a.tomorrow_at)} · ${amount(a.tomorrow_price)} לשעה</p><div class="actions">${state === "offer" ? btn("approveTomorrow", "תזמון ל" + (a.tomorrow_at ? relative(a.tomorrow_at) : "בוקר"), "calendar-check", "primary", carId(this.vehicle)) : ""}${btn("cancelTomorrow", state === "offer" ? "לא לתזמן" : "ביטול התזמון", "", "", carId(this.vehicle))}</div>`;
     } else if (a.plan_auto_extend === false) out += '<p class="note">הארכה כבויה לחניה המתוזמנת הזאת.</p>';
     else if (on && close && !a.extends_at && ["monitoring", "final"].includes(state))
       out += `<p class="note">התשלום מסתיים ב־${clock(close)}. לא תתבצע הארכה נוספת היום.</p>`;
@@ -813,8 +1182,8 @@ class CelloParkingCard extends HTMLElement {
       out += `<p class="note">ללא תשובה תתבקש הארכה בתשלום ב־${clock(a.extends_at)}.</p>`;
     else if (on && a.prompt_at && !close && state === "monitoring")
       out += '<p class="notice">שעות התשלום עדיין בבדיקה.</p>';
-    if (this.available("skip_extension"))
-      out += btn("skip", "דילוג על ההארכה הקרובה", "skip-next-outline", "flat");
+    if (a.can_skip ?? this.available("skip_extension"))
+      out += btn("skip", "דילוג על ההארכה הקרובה", "skip-next-outline", "flat", carId(this.vehicle));
     return out;
   }
   detectionPanel() {
@@ -899,14 +1268,15 @@ class CelloParkingCard extends HTMLElement {
     );
   }
   scheduleList() {
+    const plans = this.plans.filter((p) => p.vehicle === this.vehicle);
     let body = heading(
       "calendar-clock-outline",
       "תזמונים",
-      this.plans.length ? "לפי שעון ישראל" : "",
+      ok(this.vehicle) ? this.vehicleTitle(this.vehicle) : "",
       this.plansReady && !this.listError
         ? btn(
             "schedule",
-            this.plans.length || this.sensor("auto_status") === "scheduled" ? "תזמון נוסף" : "תזמון חניה",
+            plans.length || this.auto.status === "scheduled" ? "תזמון נוסף" : "תזמון חניה",
             "plus",
             "soft",
           )
@@ -914,23 +1284,23 @@ class CelloParkingCard extends HTMLElement {
     );
     if (this.listError) return body + '<p class="notice">טעינת התזמונים נכשלה. יש לרענן את הלוח.</p>';
     if (!this.plansReady) return body + '<p class="note" role="status">בודק תזמונים…</p>';
-    if (!this.plans.length && this.sensor("auto_status") === "scheduled" && this.auto.tomorrow_at)
+    if (!plans.length && this.auto.status === "scheduled" && this.auto.tomorrow_at)
       return (
         body +
         `<p class="note">נקבעה הפעלה ל${momentLabel(this.auto.tomorrow_at)}. אפשר לנהל אותה בהארכה האוטומטית.</p>`
       );
-    if (!this.plans.length)
+    if (!plans.length)
       return (
         body +
         `<div class="empty"><strong>אין תזמונים עתידיים</strong><p>אפשר לבחור מועד אחד או ימים קבועים בשבוע.</p>${btn("weekly", "בחירת ימים קבועים", "calendar-week", "flat")}</div>`
       );
     return (
       body +
-      this.plans
+      plans
         .map(
           (p) => `<article>
       <strong>${when(p.next_at)}</strong><span>${esc(dayNames(p.weekdays))}</span>
-      <p>${esc(place(p.location))} · רכב ···${esc(p.vehicle.slice(-3))}</p>
+      <p>${esc(place(p.location))} · ${this.vehicleTitle(p.vehicle)}</p>
       <p>${amount(nextRate(p))} לשעה · ${p.auto_extend ? "עם הארכה אוטומטית" : "ללא הארכה"} · ${p.reminder_minutes ? `התראה ${p.reminder_minutes} דק׳ מראש` : "ללא תזכורת"}</p>
       <div class="inline">${btn("edit", "עריכה", "pencil-outline", "flat", `data-id="${esc(p.plan_id)}"`)}${btn("cancel", "ביטול תזמון", "calendar-remove-outline", "flat danger", `data-id="${esc(p.plan_id)}"`)}</div>
     </article>`,
@@ -944,7 +1314,7 @@ class CelloParkingCard extends HTMLElement {
       ${actions ? `<footer>${actions}</footer>` : ""}`;
     // A rapid second press must never land on a newly inserted confirmation button.
     for (const button of this.sheet.querySelectorAll(
-      'footer [data-do^="pay"],footer [data-do="save"],footer [data-do="remove"],footer [data-do="enable"],footer [data-do^="detect"],footer [data-do="saveLimits"],footer [data-do="removeFavorite"]',
+      'footer [data-do^="pay"],footer [data-do^="save"],footer [data-do="remove"],footer [data-do="enable"],footer [data-do="disable"],footer [data-do^="detect"],footer [data-do="removeFavorite"]',
     )) {
       button.disabled = true;
       setTimeout(() => {
@@ -964,15 +1334,25 @@ class CelloParkingCard extends HTMLElement {
   async form(kind, plan) {
     const now = Date.now();
     const opening = kind === "tomorrow";
+    const vehicle = this.vehicle;
     const selected = this.attrs("sensor.cello_active_location");
     const city = selected.city_id ?? locationId(this.state("select.cello_city"));
     const zoneId = selected.zone_id ?? locationId(this.state("select.cello_zone"));
     this.cities = (await this.read("get_locations")).cities.sort((a, b) =>
       a.name.localeCompare(b.name, "he"),
     );
+    if (vehicle !== this.vehicle) throw Error("בחירת הרכב השתנתה. פתחו את הטופס מחדש.");
+    const preferred = this.fleetData?.default_vehicle;
+    const target = ok(vehicle)
+      ? vehicle
+      : this.vehicles.includes(preferred) && !this.otherOwner(preferred)
+        ? preferred
+        : this.vehicles.length === 1
+          ? this.vehicles[0]
+          : "";
     this.draft = {
       kind,
-      vehicle: ok(this.vehicle) ? this.vehicle : this.vehicles.length === 1 ? this.vehicles[0] : "",
+      vehicle: target,
       city_id: city,
       zone_id: zoneId,
       date: opening ? tomorrow() : dateAt(now),
@@ -980,7 +1360,7 @@ class CelloParkingCard extends HTMLElement {
       weekdays: kind === "weekly" ? [0, 1, 2, 3, 4] : [],
       weekly: kind === "weekly",
       reminder_minutes: 15,
-      auto_extend: this.autoOn && this.auto.vehicle_suffix === this.vehicle?.slice(-3),
+      auto_extend: ok(target) && this.profile(target).enabled === true,
     };
     if (plan) {
       const {
@@ -1136,7 +1516,7 @@ class CelloParkingCard extends HTMLElement {
     const isOpening = d.time === "opening";
     const cityOptions = [["", "בחירת עיר"], ...this.cities.map((c) => [c.city_id, c.name])];
     const zoneOptions = [["", "בחירת אזור"], ...this.zones.map((z) => [z.zone_id, z.name])];
-    const location = `${this.favoriteBar()}<div class="row">${field("vehicle", "רכב", [["", "בחירת רכב"], ...this.vehicles.map((v) => [v, v])], d.vehicle)}${field("city_id", "עיר", cityOptions, d.city_id)}</div>
+    const location = `${this.favoriteBar()}<div class="row">${field("vehicle", "רכב", [["", "בחירת רכב"], ...this.vehicles.map((v) => [v, [v, this.car(v)?.nickname].filter(Boolean).join(" · ")])], d.vehicle)}${field("city_id", "עיר", cityOptions, d.city_id)}</div>
       ${field("zone_id", "אזור חניה", zoneOptions, d.zone_id)}`;
     const title = d.plan_id
       ? "עריכת תזמון"
@@ -1150,11 +1530,15 @@ class CelloParkingCard extends HTMLElement {
       this.show(
         title,
         location +
-          (this.parked(d.vehicle) ? '<p class="explain">כבר קיימת חניה פעילה לרכב.</p>' : "") +
+          (this.otherOwner(d.vehicle)
+            ? '<p class="explain">הרכב משויך למשתמש אחר.</p>'
+            : this.parked(d.vehicle)
+              ? '<p class="explain">כבר קיימת חניה פעילה לרכב.</p>'
+              : "") +
           table +
           (d.zone_id !== "" && !table ? '<p class="notice">התעריפים אינם זמינים.</p>' : ""),
         btn("scheduleHere", "תזמון כאן", "calendar-plus", d.kind === "rates" ? "primary" : "") +
-          (this.parked(d.vehicle)
+          (this.parked(d.vehicle) || this.otherOwner(d.vehicle)
             ? ""
             : btn(
                 "checkStart",
@@ -1193,19 +1577,13 @@ class CelloParkingCard extends HTMLElement {
     if (["lotQuery", "accountMonth"].includes(el.name)) return;
     if (el.name === "favorite") return this.chooseFavorite(el.value);
     if (["dailyCap", "monthlyCap", "reportFrom", "reportTo"].includes(el.name)) return;
-    if (el.name === "selected") {
-      if (el.value)
-        await this.service(
-          "select_option",
-          { entity_id: "select.cello_vehicle", option: el.value },
-          "select",
-        );
-      return;
-    }
     const d = this.draft;
     if (!d || !el.name || el.name === "reference") return;
     if (["vehicle", "city_id", "zone_id"].includes(el.name)) this.unavailablePlace = null;
-    if (el.name === "vehicle" && el.value !== d.vehicle) d.auto_extend = false;
+    if (el.name === "vehicle" && el.value !== d.vehicle) {
+      d.auto_extend = this.profile(el.value).enabled === true;
+      this.favorites = null;
+    }
     if (el.name === "opening") {
       if (el.checked) d.manualTime = d.time;
       d.time = el.checked ? "opening" : d.manualTime || "";
@@ -1235,13 +1613,10 @@ class CelloParkingCard extends HTMLElement {
     return d && ok(d.vehicle) && ok(d.city_id) && ok(d.zone_id);
   }
   parked(vehicle) {
-    return (
-      (this.active && this.vehicle === vehicle) ||
-      this.attrs("sensor.cello_active_sessions").sessions?.some((s) => s.vehicle === vehicle)
-    );
+    return (this.active && this.vehicle === vehicle) || this.sessions.some((s) => s.vehicle === vehicle);
   }
   async checkLocation() {
-    if (this.draft?.kind !== "start" || !this.hasPlace()) return;
+    if (this.draft?.kind !== "start" || !this.hasPlace() || this.otherOwner(this.draft.vehicle)) return;
     await this.checkHours(this.validatePlace());
   }
   async checkHours(data, timed = false) {
@@ -1348,7 +1723,7 @@ class CelloParkingCard extends HTMLElement {
     const p = await this.read("preview_plan", data);
     if (!this.dialog.open) return;
     this.review = p;
-    const overlap = (this.attrs("sensor.cello_active_sessions").sessions || []).some(
+    const overlap = this.sessions.some(
       (s) => s.vehicle === p.vehicle && Date.parse(s.ends) > Date.parse(p.next_at),
     );
     const rates = p.rates
@@ -1393,12 +1768,52 @@ class CelloParkingCard extends HTMLElement {
       summaryRow("בתוקף עד", clock(this.sensor("parking_ends")))
     );
   }
+  async respondToRenewal(vehicle, action) {
+    if (!ok(vehicle) || vehicle !== this.vehicle) throw Error("בחירת הרכב השתנתה. יש לבדוק את ההארכה מחדש.");
+    const expected_at = action === "skip" ? this.auto.extends_at : this.auto.tomorrow_at;
+    if (!expected_at) throw Error("מועד הפעולה השתנה. יש לבדוק שוב את מצב ההארכה.");
+    const result = await this.read("renewal_action", { vehicle, action, expected_at, confirm: true });
+    if (!result?.verified || result.vehicle !== vehicle)
+      throw Error("לא ניתן לאמת את ההחלטה. בדקו את מצב ההארכה.");
+  }
   async action(key, id) {
     const p = this.plans.find((item) => item.plan_id === id);
     switch (key) {
       case "close":
         this.dialog.close();
         return;
+      case "fleet":
+        return this.loadFleet();
+      case "refreshFleet":
+        await this.press("refresh");
+        return this.loadFleet();
+      case "fleetBack":
+        return this.drawFleet();
+      case "chooseCar":
+        await this.selectCar(id);
+        if (this.dialog.open) this.dialog.close();
+        return;
+      case "manageCar":
+        return this.manageCar(id);
+      case "settingsBack":
+        return this.manageCar(this.vehicleDraft.vehicle);
+      case "reviewSettings":
+        return this.reviewSettings();
+      case "saveSettings":
+        return this.saveSettings();
+      case "addCar":
+        return this.editCar();
+      case "renameCar":
+        return this.editCar(id);
+      case "carBack":
+        return this.drawCarForm();
+      case "deleteCar":
+        if (id !== this.vehicleDraft?.vehicle) throw Error("הרכב השתנה. יש לבחור מחדש.");
+        return this.reviewCar(true);
+      case "reviewCar":
+        return this.reviewCar(false);
+      case "saveCar":
+        return this.saveCar();
       case "journal":
         return this.journal();
       case "account":
@@ -1520,6 +1935,7 @@ class CelloParkingCard extends HTMLElement {
         this.plans = (await this.read("list_plans")).plans;
         this.plansReady = true;
         this.listError = false;
+        await this.loadFleet(true);
         this.notice("נתוני החניה עודכנו");
         return;
       case "rates":
@@ -1565,6 +1981,7 @@ class CelloParkingCard extends HTMLElement {
           this.review.plan_id ? "התזמון עודכן" : "התזמון נשמר",
         );
       case "cancel":
+        if (!p) throw Error("התזמון השתנה. יש לרענן את הרשימה.");
         this.removing = { plan_id: p.plan_id, revision: p.revision };
         return this.confirm(
           "ביטול תזמון",
@@ -1585,6 +2002,7 @@ class CelloParkingCard extends HTMLElement {
           expected_price: info.price,
           expected_tariff: info.tariff_id,
         };
+        this.startSelection = this.vehicle;
         return this.confirm(
           "הפעלת חניה בתשלום",
           summaryRow("רכב", esc(data.vehicle)) +
@@ -1606,6 +2024,7 @@ class CelloParkingCard extends HTMLElement {
         const approved = this.startData;
         if (
           !approved ||
+          this.startSelection !== this.vehicle ||
           current.closes_at !== approved.expected_close ||
           current.price !== approved.expected_price ||
           current.tariff_id !== approved.expected_tariff ||
@@ -1614,17 +2033,12 @@ class CelloParkingCard extends HTMLElement {
           this.drawForm();
           throw Error("פרטי החניה השתנו. בדקו אותם לפני אישור נוסף.");
         }
-        if (this.vehicle !== approved.vehicle) {
-          await this.service(
-            "select_option",
-            { entity_id: "select.cello_vehicle", option: approved.vehicle },
-            "select",
-          );
-        }
+        if (this.vehicle !== approved.vehicle) await this.selectCar(approved.vehicle);
         await this.service("start_parking", { ...approved, confirm: true });
         break;
       }
       case "extend":
+        if (!this.selectedReady || !this.active || !this.session) throw Error("יש לבחור חניה פעילה.");
         this.extendUntil = this.sensor("parking_ends");
         this.extension = { session_id: this.session, vehicle: this.vehicle };
         return this.confirm(
@@ -1635,9 +2049,10 @@ class CelloParkingCard extends HTMLElement {
         );
       case "payExtend":
         if (
+          !this.selectedReady ||
           !this.active ||
           !this.session ||
-          this.extension.session_id !== this.session ||
+          this.extension?.session_id !== this.session ||
           this.extension.vehicle !== this.vehicle ||
           this.extendUntil !== this.sensor("parking_ends")
         )
@@ -1645,29 +2060,43 @@ class CelloParkingCard extends HTMLElement {
         await this.service("extend_parking", { ...this.extension, confirm: true });
         break;
       case "stop": {
+        if (!this.selectedReady || !this.active || !this.session) throw Error("יש לבחור חניה פעילה.");
         const data = { vehicle: this.vehicle, session_id: this.session, confirm: true };
         const details = this.currentDetails();
         const result = await this.read("request_stop", data);
-        if (!result?.pending || data.session_id !== result.session_id) throw Error("החניה השתנתה. יש לרענן.");
+        if (
+          !result?.pending ||
+          data.session_id !== result.session_id ||
+          data.vehicle !== this.vehicle ||
+          data.session_id !== this.session
+        )
+          throw Error("החניה השתנתה. יש לרענן.");
+        this.stopCar = data.vehicle;
         this.stopId = data.session_id;
         this.stopExpiry = result.expires_at;
         return this.stopPrompt(details);
       }
       case "reviewStop":
+        this.stopCar = this.attrs("binary_sensor.cello_stop_pending").vehicle;
         this.stopExpiry = this.attrs("binary_sensor.cello_stop_pending").expires_at;
         this.stopId = this.attrs("binary_sensor.cello_stop_pending").session_id;
-        if (!this.stopId || this.stopId !== this.session) throw Error("יש לבדוק את בקשת הסיום.");
+        if (!this.stopId || this.stopId !== this.session || this.stopCar !== this.vehicle)
+          throw Error("יש לבדוק את בקשת הסיום.");
         return this.stopPrompt(this.currentDetails());
       case "payStop":
         if (
+          !this.selectedReady ||
+          this.stopCar !== this.vehicle ||
+          this.stopCar !== this.attrs("binary_sensor.cello_stop_pending").vehicle ||
           !this.stopExpiry ||
-          Date.parse(this.stopExpiry) <= Date.now() ||
+          !(Date.parse(this.stopExpiry) > Date.now()) ||
           this.stopExpiry !== this.attrs("binary_sensor.cello_stop_pending").expires_at ||
           !this.stopId ||
           this.stopId !== this.session ||
           this.stopId !== this.attrs("binary_sensor.cello_stop_pending").session_id
         )
           throw Error("האישור פג או שהחניה השתנתה.");
+        this.stopId = null;
         await this.press("confirm_stop");
         break;
       case "cancelStop":
@@ -1676,60 +2105,87 @@ class CelloParkingCard extends HTMLElement {
         this.notice("בקשת הסיום בוטלה");
         return;
       case "switch":
+        if (
+          !ok(id) ||
+          id !== this.vehicle ||
+          this.otherOwner(id) ||
+          !ok(this.state("switch.cello_auto_extend"))
+        )
+          throw Error("הבחירה השתנתה. יש לבדוק את הרכב מחדש.");
+        this.renewalReview = { vehicle: id, enabled: !this.autoOn, status: this.auto.status };
         if (this.autoOn)
           return this.confirm(
             "כיבוי הארכה אוטומטית",
-            "כיבוי המתג יבטל גם הפעלת בוקר שאושרה דרך התראת סוף היום. תזמונים נפרדים יישארו בתוקף.",
+            summaryRow("רכב", this.vehicleTitle(id)) +
+              "כיבוי המתג יבטל גם הפעלת בוקר שאושרה לרכב הזה דרך התראת סוף היום. תזמונים נפרדים יישארו בתוקף.",
             "disable",
             "כיבוי",
           );
-        this.switchCar = this.vehicle;
         return this.confirm(
           "הארכה אוטומטית",
-          `לרכב ${esc(this.vehicle)} תישלח שאלה 30 דקות לפני הסיום. אם לא תתקבל תשובה, תתבקש הארכה בתשלום 5 דקות לפני הסיום. ההגדרה תישמר גם לחניות הבאות.`,
+          summaryRow("רכב", this.vehicleTitle(id)) +
+            "תישלח שאלה 30 דקות לפני הסיום. ללא תשובה תתבקש הארכה בתשלום 5 דקות לפני הסיום. ההגדרה תישמר גם לחניות הבאות של הרכב הזה.",
           "enable",
           "אישור הארכות בתשלום",
         );
       case "enable":
-      case "disable":
-        if (key === "enable" && this.switchCar !== this.vehicle) throw Error("בחירת הרכב השתנתה.");
-        await this.service(
-          key === "enable" ? "turn_on" : "turn_off",
-          { entity_id: "switch.cello_auto_extend" },
-          "switch",
-        );
+      case "disable": {
+        const request = this.renewalReview;
+        this.renewalReview = null;
+        if (
+          !request ||
+          request.vehicle !== this.vehicle ||
+          request.enabled !== (key === "enable") ||
+          request.enabled === this.autoOn ||
+          request.status !== this.auto.status
+        )
+          throw Error("הרכב או מצב ההארכה השתנו. יש לבדוק שוב את ההגדרה.");
+        const result = await this.read("set_renewal", {
+          vehicle: request.vehicle,
+          enabled: request.enabled,
+          confirm: true,
+        });
+        if (!result?.verified || result.vehicle !== request.vehicle)
+          throw Error("לא ניתן לאמת את השינוי. בדקו את מצב ההארכה לרכב.");
         this.dialog.close();
         this.notice("ההגדרה נשמרה");
         return;
+      }
       case "skip":
-        await this.press("skip_extension");
+        await this.respondToRenewal(id, "skip");
         this.notice("ההארכה הקרובה בוטלה");
         return;
       case "approveTomorrow":
-        this.morning = JSON.stringify(this.auto);
+        if (id !== this.vehicle || this.auto.status !== "offer" || !this.auto.tomorrow_at)
+          throw Error("הצעת הבוקר השתנתה. יש לבדוק את ההצעה מחדש.");
+        this.morning = JSON.stringify([this.vehicle, this.auto]);
         return this.confirm(
           "תזמון ל" + relative(this.auto.tomorrow_at),
-          `הרכב שמסתיים ב־${esc(this.auto.vehicle_suffix)} עדיין חונה ב${esc(this.auto.location)}?${summaryRow("הפעלה", when(this.auto.tomorrow_at))}${summaryRow("תעריף לשעה", amount(this.auto.tomorrow_price))}`,
+          `הרכב ${this.vehicleTitle(this.vehicle)} עדיין חונה ב${esc(this.auto.location)}?${summaryRow("הפעלה", when(this.auto.tomorrow_at))}${summaryRow("תעריף לשעה", amount(this.auto.tomorrow_price))}`,
           "payTomorrow",
           "אישור תזמון בתשלום",
         );
       case "payTomorrow":
-        if (this.morning !== JSON.stringify(this.auto)) throw Error("הפרטים השתנו.");
-        await this.press("schedule_tomorrow");
+        if (this.morning !== JSON.stringify([this.vehicle, this.auto])) throw Error("הפרטים השתנו.");
+        this.morning = null;
+        await this.respondToRenewal(this.vehicle, "tomorrow");
         this.dialog.close();
         this.notice("ההפעלה למחר נקבעה");
         return;
       case "cancelTomorrow":
-        await this.press("cancel_tomorrow");
+        await this.respondToRenewal(id, "cancel");
         this.notice("לא תופעל חניה בהצעת הבוקר");
         return;
       case "offer": {
+        this.offerCar = this.vehicle;
         let message = "";
         try {
           await this.press("review_offer");
         } catch (e) {
           message = e.message;
         }
+        if (!ok(this.offerCar) || this.offerCar !== this.vehicle || !this.available("review_offer"))
+          throw Error("הרכב או ההצעה השתנו. יש לפתוח את ההודעה מחדש.");
         return this.show(
           "הודעה מ־Cello",
           `<p class="explain">${esc(message)}</p><label>קוד ההצעה מההודעה<input name="reference" maxlength="6" autocomplete="off"></label>`,
@@ -1741,6 +2197,8 @@ class CelloParkingCard extends HTMLElement {
         this.dialog.close();
         return;
       case "payOffer":
+        if (!this.offerCar || this.offerCar !== this.vehicle || !this.available("review_offer"))
+          throw Error("הרכב או ההצעה השתנו. יש לפתוח את ההודעה מחדש.");
         await this.service(
           "set_value",
           {
@@ -1749,8 +2207,12 @@ class CelloParkingCard extends HTMLElement {
           },
           "text",
         );
+        if (this.offerCar !== this.vehicle) throw Error("בחירת הרכב השתנתה. יש לבדוק את ההצעה מחדש.");
+        this.offerCar = null;
         await this.press("confirm_offer");
         break;
+      default:
+        throw Error("הפעולה אינה זמינה. יש לרענן את הלוח.");
     }
     this.dialog.close();
     this.notice("הפעולה אומתה מול Cello");
@@ -1785,7 +2247,10 @@ ha-icon{display:inline-flex;width:22px;height:22px;--mdc-icon-size:22px;flex:non
 button *{pointer-events:none}.grow{flex:1;min-width:0}
 header,.tools,.vehicle,.head,.badge,.timeline,.pair,.note,.actions,.inline,.totals,.sheet-head,footer,.line,.check,.metrics,.segmented,.rates{display:flex;align-items:center;gap:12px}
 header,.timeline,.pair,.totals,.sheet-head{justify-content:space-between}
-header{margin-bottom:26px}.date{font-size:14px;margin-bottom:6px}.tools{gap:10px}.vehicle{background:var(--surface);border:1px solid var(--line);padding-inline-start:13px;border-radius:12px;gap:0;color:var(--accent)}.vehicle select{border:0;width:auto;max-width:175px;direction:ltr;min-height:42px;font-weight:600;color:var(--ink);padding:6px}
+header{margin-bottom:26px}.date{font-size:14px;margin-bottom:6px}.tools{gap:10px}.vehicle{padding:6px 10px;gap:8px}.vehicle ha-icon,.session ha-icon{color:var(--accent)}.vehicle ha-icon:last-child{--mdc-icon-size:16px;width:16px;height:16px}.vehicle small{font-size:12px;font-weight:400}
+.plate{font-variant-numeric:tabular-nums;letter-spacing:.04em;white-space:nowrap}.other-cars{margin:-8px 0 16px}.other-cars .notice{margin:0 0 12px}.other-cars nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,265px),1fr));gap:8px}
+.session{justify-content:flex-start;text-align:start;min-height:60px}.session[aria-pressed=true]{background:var(--soft);border-color:var(--accent)}.session small,.car-row small{font-weight:400;margin-top:2px}.session .until{margin-inline-start:auto;text-align:end;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--accent)}.session .soon{color:var(--warning)}
+.car-row{display:flex;align-items:center;justify-content:space-between;gap:9px;min-height:58px;font-weight:600}.car-row+.car-row{border-top:1px solid var(--line)}.car-row .flat{padding-block:14px}.car-row .flat[aria-pressed]{flex:1;justify-content:flex-start;text-align:start;color:var(--ink)}.car-row .flat[aria-pressed=true]{color:var(--accent)}.car-row .square{flex:none}.car-row .flat[aria-pressed] ha-icon{width:23px;height:23px;--mdc-icon-size:23px}
 .square{width:44px;padding:0;color:var(--accent)}
 .grid,.column,.row,.week{display:grid;gap:20px;align-items:start;min-width:0}
 .rates ha-icon:last-child{margin-inline-start:auto;--mdc-icon-size:18px;width:18px;color:var(--muted)}
@@ -1845,7 +2310,8 @@ details{padding-top:4px;border-top:1px solid var(--line)}summary{padding:12px 0;
 .metrics strong{font-size:44px}.metrics div+div strong{font-size:33px}
 }
 @media(max-width:700px){
-main{padding:16px 14px max(20px,env(safe-area-inset-bottom))}header{margin-bottom:16px;gap:6px}.date{font-size:11px;margin-bottom:5px}h1{font-size:25px;letter-spacing:-.6px}.tools{gap:6px}.vehicle{padding-inline-start:6px}.vehicle select{padding:4px;font-size:14px;max-width:124px}.vehicle ha-icon{--mdc-icon-size:19px;width:19px;height:19px}
+main{padding:16px 14px max(20px,env(safe-area-inset-bottom))}header{margin-bottom:16px;gap:6px}.date{font-size:11px;margin-bottom:5px}h1{font-size:25px;letter-spacing:-.6px}.tools{gap:6px}.vehicle{padding:5px 7px;font-size:14px;gap:5px}.vehicle ha-icon{--mdc-icon-size:19px;width:19px;height:19px}
+.other-cars{margin:0 0 14px}.session{padding:8px 10px;font-size:14px}.session small{font-size:12px}.car-row{flex-wrap:wrap}.car-row .flat[aria-pressed]{min-width:0}
 section{padding:16px;border-radius:18px}.grid,.column{gap:14px}.tile{width:34px;height:34px;border-radius:11px}.tile ha-icon{width:20px;height:20px;--mdc-icon-size:20px}.head p{font-size:12px}h2{font-size:18px}
 .metrics{margin:20px 0 16px}.badge{font-size:12px;padding:5px 8px}.actions{gap:8px;margin-top:16px}.actions button{font-size:14px;padding:10px 6px;gap:5px}.note{font-size:13px;gap:5px 10px}.totals b{font-size:29px}
 dialog{width:100%;margin:auto 0 0;max-height:calc(100dvh - 20px);border-radius:24px 24px 0 0}.sheet{max-height:calc(100dvh - 20px)}.sheet-head,footer{padding:12px 16px}.scroll{padding:16px}.sheet-head button{min-height:40px;width:40px}footer{padding-bottom:max(16px,env(safe-area-inset-bottom));gap:8px}footer button{padding:9px 8px;font-size:14px}

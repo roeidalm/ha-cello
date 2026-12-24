@@ -403,3 +403,108 @@ search_lots:
       required: true
       selector:
         text: {}
+fleet:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+vehicle_preview:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    operation:
+      required: true
+      selector:
+        select:
+          options:
+          - add
+          - rename
+          - delete
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    nickname:
+      selector:
+        text: {}
+vehicle_commit:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    preview_id:
+      required: true
+      selector:
+        text: {}
+    confirm:
+      required: true
+      selector:
+        boolean: {}
+vehicle_settings:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    default_vehicle:
+      selector:
+        boolean: {}
+    phone_id:
+      selector:
+        text: {}
+    confirm:
+      required: true
+      selector:
+        boolean: {}
+set_renewal:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    enabled:
+      required: true
+      selector:
+        boolean: {}
+    confirm:
+      required: true
+      selector:
+        boolean: {}
+renewal_action:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    action:
+      required: true
+      selector:
+        select:
+          options:
+          - skip
+          - tomorrow
+          - cancel
+    confirm:
+      required: true
+      selector:
+        boolean: {}
+    expected_at:
+      required: true
+      selector:
+        text: {}

@@ -6,12 +6,14 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from .account import account_report, download_document, search_lots
 from .api import AuthError, CelloError
+from .fleet import FLEET_SERVICES
 from .history_report import report
 from .planning_services import CONSENT, PLACE
 
 VEHICLE = {vol.Required("vehicle"): str}
 MONTH = {vol.Required("month"): str}
 DASHBOARD_SERVICES = {
+    **FLEET_SERVICES,
     "get_journal": {},
     "history_report": {**VEHICLE, vol.Optional("start"): str, vol.Optional("end"): str},
     "preferences": VEHICLE,
@@ -39,9 +41,11 @@ async def handle_dashboard(runtime, call: ServiceCall) -> dict:
     if not user or not user.is_active or not user.is_admin:
         raise ServiceValidationError("יש לפתוח את לוח החניה מחשבון מנהל אישי.")
     data = call.data
-    if "vehicle" in data and data["vehicle"] not in runtime.vehicle_choices:
-        raise ServiceValidationError("יש לבחור רכב רשום בחשבון.")
     try:
+        if call.service in FLEET_SERVICES:
+            return await runtime.fleet.action(call)
+        if "vehicle" in data and data["vehicle"] not in runtime.vehicle_choices:
+            raise ServiceValidationError("יש לבחור רכב רשום בחשבון.")
         if call.service == "get_journal":
             return await runtime.journal.read(call)
         if call.service == "history_report":
@@ -59,6 +63,7 @@ async def handle_dashboard(runtime, call: ServiceCall) -> dict:
         if call.service in ("preferences", "save_favorite", "remove_favorite", "set_limits"):
             return await runtime.preferences.action(call)
     except AuthError as err:
+        await runtime.journal.failed(auth=True)
         runtime.entry.async_start_reauth(runtime.hass)
         raise HomeAssistantError("יש להתחבר מחדש ל־Cello.") from err
     except CelloError as err:

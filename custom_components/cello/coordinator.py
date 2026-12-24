@@ -18,9 +18,10 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import ISRAEL, AuthError, CelloClient, CelloError, ConfirmationNeeded, Locations, Parking
-from .automatic import AutoParking
 from .availability import availability
 from .const import DEFAULT_WARNING, DOMAIN, POLL_SECONDS
+from .fleet import Fleet
+from .fleet_auto import FleetAuto
 from .history import DailyStats
 from .hours import window
 from .journal import Journal
@@ -98,7 +99,8 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self.entry = entry
         self.client = client
         self.stats = DailyStats()
-        self.auto = AutoParking(self)
+        self.fleet = Fleet(self)
+        self.auto = FleetAuto(self)
         self.planner = Planner(self)
         self.simulation = ParkingSimulation(self)
         self.journal = Journal(self)
@@ -113,10 +115,11 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self._catalog_at = self._tariff_at = 0.0
         self._lock = asyncio.Lock()
         self._warned: dict[int, str] = {}
-        self._pending: Offer | None = None
-        self._offer_timer: Callable[[], None] | None = None
-        self._reviewed = False
-        self._changing = False
+        self._offers: dict[str, Offer] = {}
+        self._offer_timers: dict[str, Callable[[], None]] = {}
+        self._offer_results: dict[str, dict] = {}
+        self._reviewed: Offer | None = None
+        self._changing: set[str] = set()
         self.stop_request: StopRequest | None = None
         self.last_result: dict = {}
         self._cancel_timer: Callable[[], None] | None = None
@@ -126,6 +129,17 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
     @property
     def selected(self) -> Parking | None:
         return next((p for p in self.data or [] if p.vehicle == self.vehicle), None)
+
+    def session_details(self, p: Parking) -> dict:
+        rates = self.stats.rates(p)
+        close = window(p, rates).closes
+        price = next((r.get("HourPrice") for r in rates if r.get("ID") == p.tariff_id), None)
+        return {
+            **p.summary(),
+            "location": self.location_name(p),
+            "paid_until": close.isoformat() if close else None,
+            "hourly_rate": price,
+        }
 
     @property
     def warning(self) -> int:
@@ -145,21 +159,22 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
     @callback
     def dismiss(self) -> None:
         self._clear_stop()
-        self._clear_offer()
+        for vehicle in tuple(self._offers):
+            self._clear_offer(vehicle)
         for parking_id in self._warned:
             persistent_notification.async_dismiss(self.hass, self._notification(parking_id))
         self._warned.clear()
 
     @callback
     def update_warnings(self, sessions: list[Parking]) -> None:
-        if offer := self._pending:
+        for offer in tuple(self._offers.values()):
             current = [p for p in sessions if p.vehicle == offer.vehicle]
             if (
-                not self.offer_active
+                not self.has_offer(offer.vehicle)
                 or [_identity(p) for p in current] != ([_identity(offer.before)] if offer.before else [])
                 or (current and not current[0].minutes)
             ):
-                self._clear_offer()
+                self._clear_offer(offer.vehicle)
         if (pending := self.stop_request) and not any(
             _identity(p) == _identity(pending.parking) and p.minutes > 0 for p in sessions
         ):
@@ -245,7 +260,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 await self.journal.connected(sessions)
                 return sessions
             except AuthError as err:
-                await self.journal.failed()
+                await self.journal.failed(auth=True)
                 raise ConfigEntryAuthFailed from err
             except (CelloError, OSError, TimeoutError) as err:
                 await self.journal.failed()
@@ -279,7 +294,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             else:
                 raise ServiceValidationError("Invalid Cello selection")
             if previous != (self.vehicle, self.city_id, self.zone_id):
-                self._clear_offer()
+                self._clear_offer(previous[0])
             if kind != "vehicle":
                 self._destination_chosen = True
                 self.schedules = None
@@ -287,6 +302,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 try:
                     await self._tariffs(force=True)
                 except AuthError as err:
+                    await self.journal.failed(auth=True)
                     self.entry.async_start_reauth(self.hass)
                     raise HomeAssistantError("Sign in to Cello again") from err
                 finally:
@@ -322,11 +338,12 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         p = self.selected
         if not self.last_update_success or not p or not p.minutes:
             raise ServiceValidationError("Refresh and select an active parking session")
+        self.fleet.authorize(p.vehicle, user_id)
         if args.get("vehicle", p.vehicle) != p.vehicle or args.get("session_id", p.id) != p.id:
             raise ServiceValidationError("Selected parking no longer matches the request")
         if sum(row.vehicle == p.vehicle for row in self.data) != 1:
             raise ServiceValidationError("Ambiguous parking session")
-        self._clear_offer()
+        self._clear_offer(p.vehicle)
         self._clear_stop()
         expires = datetime.now(UTC) + timedelta(seconds=STOP_WINDOW)
         self.stop_request = StopRequest(p, user_id, monotonic() + STOP_WINDOW, expires)
@@ -363,28 +380,45 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         )
 
     @property
+    def _pending(self) -> Offer | None:
+        return self._offers.get(self.vehicle)
+
+    def has_offer(self, vehicle: str | None) -> bool:
+        offer = self._offers.get(vehicle)
+        return offer is not None and monotonic() < offer.deadline
+
+    @property
     def offer_active(self) -> bool:
-        return self._pending is not None and monotonic() < self._pending.deadline
+        return self.has_offer(self.vehicle)
 
     @property
     def offer_ready(self) -> bool:
-        return self.offer_active and self._reviewed
+        return self.offer_active and self._reviewed is self._pending
+
+    @property
+    def visible_result(self) -> dict:
+        return self._offer_results.get(self.vehicle, self.last_result)
 
     @callback
-    def _clear_offer(self) -> None:
-        if self._offer_timer:
-            self._offer_timer()
-            self._offer_timer = None
-        self._pending = None
-        self._reviewed = False
-        if self.last_result.get("status") == "confirmation_required":
+    def _clear_offer(self, vehicle: str | None) -> None:
+        if cancel := self._offer_timers.pop(vehicle, None):
+            cancel()
+        if self._reviewed is self._offers.pop(vehicle, None):
+            self._reviewed = None
+        self._offer_results.pop(vehicle, None)
+        if (
+            self.last_result.get("status") == "confirmation_required"
+            and self.last_result["vehicle"] == vehicle
+        ):
             self.last_result = {}
 
     @callback
-    def _expire_offer(self, _now) -> None:
-        if _now is not None and self._pending:
+    def _expire_offer(self, offer: Offer, now) -> None:
+        if self._offers.get(offer.vehicle) is not offer:
+            return
+        if now is not None:
             self.journal.record("offer_expired")
-        self._clear_offer()
+        self._clear_offer(offer.vehicle)
         self.async_update_listeners()
 
     def _offer_for(self, user_id: str | None) -> Offer:
@@ -407,16 +441,16 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
     @callback
     def enter_reference(self, user_id: str, value: str) -> None:
         offer = self._offer_for(user_id)
-        self._reviewed = value.strip().upper() == offer.reference
+        self._reviewed = offer if value.strip().upper() == offer.reference else None
         self.async_update_listeners()
         if not self._reviewed:
             raise ServiceValidationError("Review the current Cello message and enter its reference")
 
     @callback
     def cancel_offer(self, user_id: str) -> None:
-        self._offer_for(user_id)
+        offer = self._offer_for(user_id)
         self.journal.record("offer_cancelled")
-        self._expire_offer(None)
+        self._expire_offer(offer, None)
 
     async def confirm_offer(self, user_id: str) -> dict:
         offer = self._offer_for(user_id)
@@ -446,8 +480,6 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             raise ServiceValidationError("Set confirm to true to authorize this parking action")
         if action == "stop_parking" and not approval:
             raise ServiceValidationError("Request a stop and confirm it separately")
-        if self._changing:
-            raise ServiceValidationError("A parking action is already in progress")
         if args.get("accept_confirmation"):
             self._offer_for(user_id)
             if not self.offer_ready:
@@ -461,14 +493,19 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             raise ServiceValidationError("Choose a registered vehicle")
         shown = [p for p in self.data or [] if p.vehicle == vehicle]
         previous_result = self.last_result
-        self._changing = True
+        if vehicle in self._changing:
+            raise ServiceValidationError("A parking action is already in progress")
+        actor = approval.user_id if approval else user_id
+        self.fleet.authorize(vehicle, actor)
+        self._changing.add(vehicle)
         try:
             async with self._lock:
+                self.fleet.authorize(vehicle, actor)
                 return await self._change_locked(
                     action, args, vehicle, city, zone, shown, approval, user_id, guard
                 )
         except AuthError as err:
-            await self.journal.failed()
+            await self.journal.failed(auth=True)
             self.entry.async_start_reauth(self.hass)
             raise HomeAssistantError("Sign in to Cello again") from err
         except CelloError as err:
@@ -480,7 +517,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 self.journal.record(f"{action}_blocked")
             raise
         finally:
-            self._changing = False
+            self._changing.discard(vehicle)
 
     @callback
     def _result(self, action: str, vehicle: str, status: str) -> None:
@@ -491,6 +528,8 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             "status": status,
             "checked_at": datetime.now(UTC).isoformat(),
         }
+        if status == "confirmation_required":
+            self._offer_results[vehicle] = self.last_result
         self.async_update_listeners()
         if status in ("verified", "unverified"):
             self.hass.bus.async_fire(
@@ -594,9 +633,9 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 raise ServiceValidationError("No matching pending Cello confirmation")
             code = offer.code
             self.journal.record("offer_approved")
-        elif self.offer_active:
+        elif self.has_offer(vehicle):
             raise ServiceValidationError("Review or cancel the pending Cello offer first")
-        self._clear_offer()
+        self._clear_offer(vehicle)
         if action == "stop_parking" and (
             not approval
             or not before
@@ -659,7 +698,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 raise HomeAssistantError("Parking changed during confirmation. Check Cello before retrying")
             if not user_id:
                 raise HomeAssistantError("Cello needs personal confirmation. Review parking in the dashboard")
-            self._pending = Offer(
+            offer = self._offers[vehicle] = Offer(
                 user_id,
                 action,
                 vehicle,
@@ -671,8 +710,15 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 monotonic() + OFFER_WINDOW,
                 expected=expected,
             )
-            self._offer_timer = async_call_later(self.hass, OFFER_WINDOW, self._expire_offer)
+
+            @callback
+            def expire(now):
+                self._expire_offer(offer, now)
+
+            self._offer_timers[vehicle] = async_call_later(self.hass, OFFER_WINDOW, expire)
             self._cooldown.pop(vehicle, None)
+            if vehicle != self.vehicle:
+                raise ServiceValidationError("יש לבחור את הרכב המתאים בלוח ולאשר את הצעת Cello.")
             self.review_offer(user_id)
         if action == "stop_parking":
             verified = not current and not any(p.id == before.id for p in after + app)
