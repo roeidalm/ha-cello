@@ -311,6 +311,23 @@ async def _check_manual_renewal(hass, entry, client, owner, action):
     other = await hass.auth.async_create_user("Second operator", group_ids=[GROUP_ID_ADMIN])
     replacement = replace(PARKED, id=1001, start=NOW, end=NOW + timedelta(hours=3))
     views = ([PARKED], [], [replacement])
+    entries = hass.config_entries.async_entries
+    phones = [
+        Mock(
+            entry_id=name,
+            disabled_by=None,
+            state=ConfigEntryState.LOADED,
+            data={"user_id": user_id, "device_name": name, "os_name": "iOS", "model": "iPhone"},
+        )
+        for name, user_id in (("other_phone", other.id), ("owner_phone", owner.user_id))
+    ]
+    messages = []
+
+    def with_phones(domain=None, *args, **kwargs):
+        return phones if domain == "mobile_app" else entries(domain, *args, **kwargs)
+
+    async def receive(call):
+        messages.append((call.service, call.data))
 
     async def check_guards(service, fields):
         for field in fields.keys() - {"config_entry_id"}:
@@ -324,8 +341,11 @@ async def _check_manual_renewal(hass, entry, client, owner, action):
 
     results = []
     remove_listener = hass.bus.async_listen("cello_parking_result", results.append)
+    for phone in phones:
+        hass.services.async_register("notify", f"mobile_app_{phone.entry_id}", receive)
     try:
         with (
+            patch.object(hass.config_entries, "async_entries", new=with_phones),
             patch.dict(runtime._completed, clear=True),  # Previous synthetic start is outside cooldown.
             patch("custom_components.cello.manual_renewal._now", return_value=NOW),
             patch.object(runtime.auto, "_calendar", new=AsyncMock(return_value=())),
@@ -343,7 +363,8 @@ async def _check_manual_renewal(hass, entry, client, owner, action):
             with pytest.raises(ServiceValidationError):
                 await action("confirm_renewal", context=Context(user_id=other.id), **approval)
             write.assert_not_awaited()
-            assert not results and hass.states.is_state("binary_sensor.cello_stop_pending", "off")
+            assert not messages and not results
+            assert hass.states.is_state("binary_sensor.cello_stop_pending", "off")
             response = await action("confirm_renewal", context=owner, **approval)
             assert response["verified"] and response["app_verified"]
             assert response["parking"] == replacement.summary()
@@ -353,11 +374,18 @@ async def _check_manual_renewal(hass, entry, client, owner, action):
             await hass.async_block_till_done()
             [result] = results
             assert result.data["action"] == "extend_parking" and result.data["status"] == "verified"
-            assert "notification_source" not in result.data and approval["renewal_id"] not in str(result.data)
+            assert result.data["notification_source"] == "renewal"
+            [(service, message)] = messages
+            assert service == "mobile_app_owner_phone"
+            assert message["title"] == "Cello" and message["message"] == "החניה הוארכה"
+            assert "actions" not in message.get("data", {})
+            assert approval["renewal_id"] not in str((result.data, message))
             sensor = hass.states.get("sensor.cello_last_verification")
             assert sensor.state == "verified" and sensor.attributes["action"] == "extend_parking"
     finally:
         remove_listener()
+        for phone in phones:
+            hass.services.async_remove("notify", f"mobile_app_{phone.entry_id}")
 
 
 async def _check_fleet(hass, client, owner, action):

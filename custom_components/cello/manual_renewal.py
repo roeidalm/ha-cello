@@ -241,12 +241,12 @@ class ManualRenewal:
             )
         except (Exception, asyncio.CancelledError) as exc:
             issue = ExtensionNotVerified(stage)
-            c._result("extend_parking", car, "unverified", source, issue=issue)
+            await c._finish_action("extend_parking", car, "unverified", source, approval.user, issue)
             if isinstance(exc, (asyncio.CancelledError, AuthError)):
                 raise
             raise issue from exc
         c.journal.record("start_parking_verified")
-        c._result("extend_parking", car, "verified", source)
+        await c._finish_action("extend_parking", car, "verified", source, approval.user)
         auto = c.auto.for_vehicle(car)
         auto._follow_up = None
         # Ancillary failures must not turn verified payment into an invitation to retry.

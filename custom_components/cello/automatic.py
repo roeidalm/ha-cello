@@ -495,18 +495,46 @@ class AutoParking:
     def _dismiss(self) -> None:
         persistent_notification.async_dismiss(self.hass, self._tag)
 
-    async def _notify(self, title: str, text: str, actions: dict | None = None, *, brief=False) -> bool:
+    async def notify_renewal(self, owner: str | None, problem: str | None = None) -> None:
+        """Deliver one terminal message without enabling a profile or choosing another driver."""
+        title, message = "Cello", "החניה הוארכה"
+        if problem:
+            title = "Cello · נדרשת בדיקת חניה מיידית"
+            car = self._vehicle or self.state.get("vehicle")
+            message = f"{vehicle_label(self.c, car)}\n{problem}" if car else problem
+        owner = owner or self.state.get("owner")
+        expected = self.state.get("phone") if self.state.get("owner") == owner else None
+        sent = False
+        try:
+            if owner:
+                sent = await self._push(owner, expected, title, message)
+        except Exception as exc:
+            # Never recast a verified charge as a payment failure or retry an uncertain push.
+            _LOGGER.warning("Unable to send mobile renewal result (%s)", type(exc).__name__)
+        try:
+            if sent:
+                self._dismiss()
+            else:
+                persistent_notification.async_create(self.hass, message, title, self._tag)
+        except Exception as exc:
+            _LOGGER.warning("Unable to update local renewal notice (%s)", type(exc).__name__)
+
+    async def _notify(self, title: str, text: str, actions: dict | None = None) -> bool:
         """Only the enabling user's paired phone receives one-use action references."""
         suffix = vehicle_label(self.c, self.state["vehicle"])
         location = self.state.get("location")
-        if not brief:
-            text = f"{suffix}{' · ' + location if location else ''}\n{text}"
+        text = f"{suffix}{' · ' + location if location else ''}\n{text}"
         persistent_notification.async_create(self.hass, text, title, self._tag)
+        return await self._push(self.state["owner"], self.state["phone"], title, text, actions)
+
+    async def _push(
+        self, owner: str, expected: str | None, title: str, text: str, actions: dict | None = None
+    ) -> bool:
         try:
-            await self.phone_for(self.state["owner"], self.state["phone"])
+            device = await self.phone_for(owner, expected)
         except ServiceValidationError:
             return False
-        phone = self._phones(self.state["owner"]).get(self.state["phone"])
+        phone = self._phones(owner).get(device)
         if not phone:
             return False
         extra = {"url": DASHBOARD, "tag": self._tag}
@@ -988,7 +1016,7 @@ class AutoParking:
             return
         await self._save({**self._base(keep_plan=True), "status": "monitoring"})
         if p:
-            await self._notify("Cello", "החניה הוארכה", brief=True)
+            await self.notify_renewal(s["owner"])
             return
         title = "החניה הופעלה"
         end = (result.get("parking") or {}).get("ends")

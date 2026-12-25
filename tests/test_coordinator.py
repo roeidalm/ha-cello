@@ -9,7 +9,7 @@ import pytest
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
-from custom_components.cello import coordinator
+from custom_components.cello import automatic, coordinator
 from custom_components.cello.api import (
     ISRAEL,
     AuthError,
@@ -32,6 +32,7 @@ APPROVAL = coordinator.StopRequest(SESSION, "testuser", float("inf"), NOW)
 @pytest.fixture
 def parking(monkeypatch):
     monkeypatch.setattr(coordinator, "persistent_notification", Mock())
+    monkeypatch.setattr(automatic, "persistent_notification", Mock())
     monkeypatch.setattr(coordinator, "async_call_later", Mock())
     client = Mock(spec=CelloClient)
     client.active.return_value = [SESSION]
@@ -41,6 +42,8 @@ def parking(monkeypatch):
     client.tariffs.return_value = []
     entry = Mock(entry_id="test-account", options={"warning_minutes": 10})
     obj = coordinator.CelloCoordinator(Mock(), entry, client)
+    obj.hass.config_entries.async_entries.return_value = []
+    obj.hass.services.async_call = AsyncMock()
     obj.vehicles, obj.locations = client.vehicles.return_value, client.locations.return_value
     obj.vehicle, obj.city_id, obj.zone_id = CAR, 5, 12
     obj.data = [SESSION]
@@ -666,13 +669,25 @@ async def test_explicit_provider_error_is_not_retried_or_exposed(parking):
     parking.client.change.assert_awaited_once()
 
 
-async def test_user_action_still_triggers_ordinary_notification(parking):
+def _install_phone(parking, name="test", owner="testuser"):
+    phone = Mock(entry_id=name, disabled_by=None, data={"user_id": owner, "device_name": name})
+    parking.hass.config_entries.async_entries.return_value.append(phone)
+    parking.hass.services.has_service.return_value = True
+    return phone
+
+
+async def test_direct_extension_sends_one_component_notification(parking):
+    _install_phone(parking, owner="owner")
     parking.client.active.side_effect = [[SESSION], [EXTENDED]]
     parking.client.app_active.return_value = [EXTENDED]
     await parking.change("extend_parking", CONFIRM, user_id="owner")
     event, data = parking.hass.bus.async_fire.call_args.args
     assert event == "cello_parking_result" and data["status"] == "verified"
-    assert "notification_source" not in data
+    assert data["notification_source"] == "renewal"
+    parking.hass.services.async_call.assert_awaited_once()
+    domain, service, payload = parking.hass.services.async_call.await_args.args
+    assert (domain, service) == ("notify", "mobile_app_test")
+    assert payload["message"] == "החניה הוארכה"
 
 
 RENEW = {**CONFIRM, "vehicle": CAR, "session_id": SESSION.id}
@@ -795,6 +810,9 @@ async def test_renewal_revalidates_before_stop(parking, renewal_quote, reason, m
     ],
 )
 async def test_one_result_per_renewal_and_no_replay(parking, renewal_quote, case):
+    _install_phone(parking)
+    _install_phone(parking, "other", "another-user")
+    send = parking.hass.services.async_call
     client = parking.client
     changes = {
         "wrong_car": {"vehicle": OTHER},
@@ -807,6 +825,7 @@ async def test_one_result_per_renewal_and_no_replay(parking, renewal_quote, case
     async def write(action, vehicle, city, zone, before, code):
         assert (vehicle, city, zone, code) == (CAR, 5, 12, None)
         assert not _renewal_events(parking)
+        send.assert_not_awaited()
         assert parking._lock.locked() and CAR in parking._changing
         if action == "stop_parking":
             assert before == SESSION
@@ -859,5 +878,55 @@ async def test_one_result_per_renewal_and_no_replay(parking, renewal_quote, case
         stage = "stop_unknown" if case.startswith("stop_") else "restart_unknown"
         assert result["detail"] == coordinator.EXTENSION_REASONS[stage]
         assert result["renewal_issue"] == f"extension_{stage}"
-    assert "notification_source" not in result and renewal_quote["renewal_id"] not in repr(result)
-    assert not parking.offer_active and "private" not in repr(result)
+    assert result["notification_source"] == "renewal"
+    send.assert_awaited_once()
+    domain, service, payload = send.await_args.args
+    assert (domain, service) == ("notify", "mobile_app_test")
+    assert payload["data"]["url"] == automatic.DASHBOARD and "actions" not in payload["data"]
+    assert renewal_quote["renewal_id"] not in repr((result, payload))
+    assert not parking.offer_active and "private" not in repr((result, payload))
+    if verified:
+        assert (payload["title"], payload["message"]) == ("Cello", "החניה הוארכה")
+    else:
+        assert result["detail"] in payload["message"] and "החניה הוארכה" not in repr(payload)
+    automatic.persistent_notification.async_create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "ambiguous", "unavailable", "disabled", "failed", "unexpected", "pinned"]
+)
+async def test_notification_failure_never_retries_or_redirects_renewal(parking, renewal_quote, case):
+    _install_phone(parking, "stranger", "other-user")
+    if case != "missing":
+        phone = _install_phone(parking)
+        if case in ("ambiguous", "pinned"):
+            _install_phone(parking, "second")
+        if case == "disabled":
+            phone.disabled_by = "user"
+    auto = parking.auto.for_vehicle(CAR)
+    if case in ("unavailable", "pinned"):
+        auto.state = {
+            "owner": "testuser",
+            "vehicle": CAR,
+            "status": "monitoring",
+            "phone": "second" if case == "pinned" else "unavailable",
+        }
+    send = parking.hass.services.async_call
+    if case == "failed":
+        send.side_effect = TimeoutError()
+    if case == "unexpected":
+        send.side_effect = RuntimeError("private notification details")
+    client = parking.client
+    client.active.side_effect = client.app_active.side_effect = [[SESSION], [], [REPLACEMENT]]
+    result = await parking.renewal.confirm(renewal_quote, "testuser")
+    assert result["verified"] and result["app_verified"]
+    assert [c.args[0] for c in client.change.await_args_list] == ["stop_parking", "start_parking"]
+    [event] = _renewal_events(parking)
+    assert event["notification_source"] == "renewal" and event["status"] == "verified"
+    assert send.await_count == int(case in ("failed", "unexpected", "pinned"))
+    saved = automatic.persistent_notification.async_create
+    if case == "pinned":
+        assert send.await_args.args[1] == "mobile_app_second"
+        saved.assert_not_called()
+    else:
+        saved.assert_called_once_with(parking.hass, "החניה הוארכה", "Cello", auto._tag)

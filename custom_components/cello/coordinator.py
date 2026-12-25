@@ -611,6 +611,25 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 },
             )
 
+    async def _finish_action(
+        self,
+        action: str,
+        vehicle: str,
+        status: str,
+        source: str | None,
+        user: str | None,
+        issue: ExtensionNotVerified | None = None,
+    ) -> None:
+        """A phone decision has its own controller. Dashboard renewals use the same sender here."""
+        if action != "extend_parking" or source:
+            self._result(action, vehicle, status, source, issue)
+            return
+        self._result(action, vehicle, status, "renewal", issue)
+        problem = None
+        if status != "verified":
+            problem = issue.parking_reason if issue else "לא ניתן לאמת הארכה. יש לבדוק מיד את החניה ב־Cello."
+        await self.auto.for_vehicle(vehicle).notify_renewal(user, problem)
+
     async def _check_start_terms(self, city: int, zone: int, expected: StartTerms) -> None:
         """Recheck the approved terms after any waits, including the closing minute."""
         try:
@@ -734,9 +753,9 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             raise
         except (CelloError, HomeAssistantError, asyncio.CancelledError) as exc:
             issue = exc if isinstance(exc, ExtensionNotVerified) else None
-            self._result(action, vehicle, "unverified", notification_source, issue)
+            await self._finish_action(action, vehicle, "unverified", notification_source, user_id, issue)
             raise
-        self._result(action, vehicle, "verified", notification_source)
+        await self._finish_action(action, vehicle, "verified", notification_source, user_id)
         await self.journal.connected(self.data)
         await self.stats.update(self.client, self.data, self.city_id, self.zone_id, self.schedules)
         self.async_update_listeners()
