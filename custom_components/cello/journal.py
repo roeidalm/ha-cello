@@ -25,6 +25,20 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 LIMIT = 100
 STALE = timedelta(seconds=2 * POLL_SECONDS + 30)
+EXTENSION_REASONS = {
+    "http": "לא התקבל מענה תקין משרת ההארכות של Cello.",
+    "provider": "Cello החזירה שגיאה בבקשת ההארכה.",
+    "park": "Cello החזירה קוד חניה שאינו מאשר הארכה.",
+    "free": "Cello דיווחה שהחניה ללא תשלום. יש לבדוק את השילוט.",
+    "no_session": "בתשובת Cello לא התקבל אישור חניה מעודכן.",
+    "unavailable": "אחד ממקורות המידע של Cello לא היה זמין לאימות ההארכה.",
+    "disagree": "שני מקורות המידע של Cello הציגו פרטי חניה שונים.",
+    "request": "לא התקבל אישור תקין לבקשת ההארכה.",
+    "changed": "פרטי החניה השתנו. אין אישור להארכת החניה המקורית.",
+    "pending": "Cello ענתה לבקשה, אך שעת הסיום עדיין לא השתנתה.",
+    "progress": "Cello מדווחת על חניה פעילה ללא שינוי בשעת הסיום.",
+    "unchanged": "שעת הסיום בשני מקורות המידע של Cello עדיין לא השתנתה.",
+}
 # Strict allowlist. Never persist an exception message, service arguments or identifiers.
 EVENTS = {
     "vehicle_add": ("ok", "הוספת רכב אומתה ב־Cello"),
@@ -53,6 +67,8 @@ EVENTS = {
     "auto_unanswered": ("info", "לא התקבל אישור להפעלה בבוקר"),
     "auto_covered": ("info", "קיים תזמון למחר. לא נוצר תזמון נוסף"),
     "auto_blocked": ("error", "הפעולה האוטומטית נעצרה. יש לבדוק ב־Cello"),
+    "auto_follow_on": ("ok", "חניה חדשה באותו מקום אומתה בשני מקורות ב־Cello"),
+    "auto_extended_late": ("ok", "שעת סיום מאוחרת יותר אומתה בבדיקה חוזרת מול Cello"),
     "plan_created": ("ok", "אושר תזמון חד־פעמי"),
     "plan_weekly": ("ok", "אושר תזמון שבועי"),
     "plan_changed": ("ok", "התזמון עודכן"),
@@ -70,6 +86,7 @@ EVENTS = {
     "cap_blocked": ("warning", "הפעולה נחסמה בבדיקת מגבלת ההוצאה"),
     "limits_changed": ("info", "מגבלות ההוצאה עודכנו"),
 }
+EVENTS.update({f"extension_{key}": ("warning", label) for key, label in EXTENSION_REASONS.items()})
 for _action, _label in (
     ("start_parking", "הפעלת חניה"),
     ("extend_parking", "הארכת חניה"),

@@ -151,6 +151,10 @@ async def test_scheduled_from_idle_survives_restart_and_verifies_both_sources(si
     assert sim.c.last_result["status"] == "verified"
     assert sim.c.auto.enabled == renew and sim.saved == {}
     assert "הופעלה" in sim.send.await_args.args[2]["title"]
+    assert "16:15" in sim.send.await_args.args[2]["message"]
+    assert sim.send.await_count == 2  # Advance reminder and a single start result.
+    [event] = [c for c in sim.c.hass.bus.async_fire.call_args_list if c.args[0] == "cello_parking_result"]
+    assert event.args[1]["notification_source"] == "plan"
     await sim.boot()
     await sim.run(START)
     sim.client.change.assert_awaited_once()
@@ -326,6 +330,9 @@ async def test_uncertain_result_no_retry_after_reboot(sim):
     await sim.run(START)
     assert sim.c.last_result["status"] == "unverified"
     assert "נדרשת בדיקה" in sim.send.await_args.args[2]["title"]
+    sim.send.assert_awaited_once()
+    [event] = [c for c in sim.c.hass.bus.async_fire.call_args_list if c.args[0] == "cello_parking_result"]
+    assert event.args[1]["notification_source"] == "plan"
     await sim.boot()
     await sim.run(START)
     sim.client.change.assert_awaited_once()

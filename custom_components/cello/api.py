@@ -26,6 +26,15 @@ class AuthError(CelloError):
     """Reauthentication or another code is required."""
 
 
+class ExtensionIssue(CelloError):
+    """Keep only a bounded status code and an allowlisted category, never a response body."""
+
+    def __init__(self, reason: str, code=None) -> None:
+        self.reason = reason
+        self.code = code if type(code) is int and -1 <= code <= 999 else None
+        super().__init__("Cello did not confirm the extension")
+
+
 class ConfirmationNeeded(CelloError):
     """An additional, transaction-specific consent is required."""
 
@@ -187,6 +196,8 @@ class CelloClient:
                 if response.status in (401, 403):
                     raise AuthError("Cello authorization expired")
                 if response.status != 200:
+                    if route == "ParkingSession/ExtendParking":
+                        raise ExtensionIssue("http", response.status)
                     raise CelloError(f"Cello HTTP status {response.status}")
                 doc = await response.json()
         except (ClientError, TimeoutError, ValueError) as err:
@@ -197,6 +208,8 @@ class CelloClient:
         if status in (401, 403) or (route == "AccountV2/Login" and status != 200):
             raise AuthError("Cello authorization failed")
         if status != 200:
+            if route == "ParkingSession/ExtendParking":
+                raise ExtensionIssue("provider", status)
             raise CelloError(
                 f"Cello request rejected (status {status if type(status) is int else 'unknown'})"
             )
@@ -319,8 +332,8 @@ class CelloClient:
         zone_id: int,
         parking: Parking | None,
         confirmation: str | int | None = None,
-    ) -> None:
-        """One request only. The caller must verify its effect against the session list."""
+    ) -> int | None:
+        """One request only. The optional status is diagnostic, never proof of parking."""
         if parking and (parking.vehicle, parking.city_id, parking.zone_id) != (vehicle, city_id, zone_id):
             raise CelloError("Parking context mismatch")
         if (action == "start_parking") != (parking is None):
@@ -353,5 +366,16 @@ class CelloClient:
                     raise CelloError("Ambiguous Cello confirmation. Review it in Cello")
                 message = message.replace(str(code), "[redacted]")
             raise ConfirmationNeeded(message, code)
+        if action == "extend_parking":
+            status = response.get("StatusPark")
+            if type(status) is int:
+                if status == 11:
+                    raise ExtensionIssue("free", status)
+                if status not in (1, 10):
+                    raise ExtensionIssue("park", status)
+                return status
+            if response.get("Message") and not response.get("Session"):
+                raise ExtensionIssue("no_session")
         if response.get("Message") and not response.get("Session"):
             raise CelloError("Cello did not confirm the parking action")
+        return None

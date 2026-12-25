@@ -608,3 +608,68 @@ async def test_additional_confirmation_retains_approved_terms(quoted, change):
         else:
             await quoted.confirm_offer("owner")
     quoted.client.change.assert_awaited_once()
+
+
+async def test_delayed_extension_only_repeats_the_two_reads(parking, monkeypatch):
+    delay = AsyncMock()
+    monkeypatch.setattr(coordinator.asyncio, "sleep", delay)
+    parking.client.change.return_value = 1
+    parking.client.active.side_effect = [[SESSION], [EXTENDED], [EXTENDED]]
+    parking.client.app_active.side_effect = [[SESSION], [SESSION], [EXTENDED]]
+    result = await parking.change(
+        "extend_parking",
+        CONFIRM,
+        user_id="owner",
+        guard=lambda p: p == SESSION,
+        notification_source="renewal",
+    )
+    assert result["verified"] and result["app_verified"]
+    delay.assert_awaited_once()
+    parking.client.change.assert_awaited_once()
+    assert parking.client.active.await_count == parking.client.app_active.await_count == 3
+    event, data = parking.hass.bus.async_fire.call_args.args
+    assert event == "cello_parking_result" and data["notification_source"] == "renewal"
+    assert not parking.observe_coverage(EXTENDED, same_session=True)
+
+
+@pytest.mark.parametrize("reply,category", [(1, "pending"), (10, "progress"), (None, "unchanged")])
+async def test_unchanged_end_has_a_safe_reason_and_manual_coverage_is_distinct(
+    parking, monkeypatch, reply, category
+):
+    monkeypatch.setattr(coordinator.asyncio, "sleep", AsyncMock())
+    parking.client.change.return_value = reply
+    with pytest.raises(coordinator.ExtensionNotVerified) as raised:
+        await parking.change(
+            "extend_parking", CONFIRM, guard=lambda p: p == SESSION, notification_source="renewal"
+        )
+    assert raised.value.event == "extension_" + category
+    assert parking.last_result["detail"] == raised.value.parking_reason
+    assert parking.last_result["status"] == "unverified"
+    assert parking.hass.bus.async_fire.call_count == 1
+    newer = replace(EXTENDED, id=732, start=NOW)
+    parking.data = [newer]
+    assert parking.observe_coverage(newer, same_session=False)
+    assert not parking.observe_coverage(newer, same_session=False)
+    assert parking.last_result["status"] == "unverified"
+    assert parking.last_result["covered_until"] == newer.end.isoformat()
+    assert not parking.last_result["same_session"]
+    assert parking.hass.bus.async_fire.call_count == 1
+    parking.client.change.assert_awaited_once()
+
+
+async def test_explicit_provider_error_is_not_retried_or_exposed(parking):
+    parking.client.change.side_effect = coordinator.ExtensionIssue("provider", 500)
+    with pytest.raises(coordinator.ExtensionNotVerified) as raised:
+        await parking.change("extend_parking", CONFIRM, guard=lambda p: True, notification_source="renewal")
+    assert "500" in raised.value.parking_reason
+    assert parking.client.active.await_count == parking.client.app_active.await_count == 2
+    parking.client.change.assert_awaited_once()
+
+
+async def test_user_action_still_triggers_ordinary_notification(parking):
+    parking.client.active.side_effect = [[SESSION], [EXTENDED]]
+    parking.client.app_active.return_value = [EXTENDED]
+    await parking.change("extend_parking", CONFIRM, user_id="owner")
+    event, data = parking.hass.bus.async_fire.call_args.args
+    assert event == "cello_parking_result" and data["status"] == "verified"
+    assert "notification_source" not in data

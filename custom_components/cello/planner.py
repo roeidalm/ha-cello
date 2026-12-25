@@ -558,8 +558,9 @@ class Planner:
                 outcome, reason = await self._execute(p)
             except SpendingBlocked as err:
                 outcome, reason = "plan_blocked", str(err)
-            except ERRORS:
-                outcome, reason = "plan_check", "לא ניתן לאמת את ההפעלה. בדקו ב־Cello. לא יישלח ניסיון חוזר."
+            except ERRORS as err:
+                detail = getattr(err, "parking_reason", None) or "לא ניתן לאמת את ההפעלה."
+                outcome, reason = "plan_check", f"{detail} בדקו ב־Cello. לא יישלח ניסיון חוזר."
                 if offer_pending(self.c, p["vehicle"]):
                     reason = "נדרש אישור אישי נוסף. בדקו את ההצעה בלוח החניה בתוך 90 שניות."
         if p["revision"] in self._veto:
@@ -626,4 +627,5 @@ class Planner:
         result = await auto.start_planned(owner, phone, params, p["auto_extend"], before_send)
         if not result.get("verified") or not result.get("app_verified"):
             return "plan_check", "ההפעלה לא אומתה. בדקו את מצב החניה ב־Cello."
-        return "plan_verified", "ההפעלה המתוזמנת אומתה מול Cello."
+        end = datetime.fromisoformat(result["parking"]["ends"]).astimezone(ISRAEL)
+        return "plan_verified", f"ההפעלה המתוזמנת אומתה מול Cello. החניה פעילה עד {end:%H:%M}."

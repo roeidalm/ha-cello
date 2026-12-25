@@ -86,8 +86,9 @@ class Simulation:
     def save(self, state):
         self.saved = state.copy()
 
-    async def change(self, action, params, *, guard, user_id):
+    async def change(self, action, params, *, guard, user_id, notification_source):
         assert user_id == OWNER
+        assert notification_source == "renewal"
         assert action in ("start_parking", "extend_parking")
         assert self.saved["status"] == "checking"
         row = next((p for p in self.c.data if p.vehicle == CAR), None)
@@ -500,8 +501,9 @@ async def planned(sim, auto_extend, *, session=SESSION, guard=lambda p: True, fa
         "confirm": True,
     }
 
-    async def start(action, data, *, guard, user_id):
+    async def start(action, data, *, guard, user_id, notification_source):
         assert (action, data, user_id) == ("start_parking", params, OWNER)
+        assert notification_source == "plan"
         if not guard(None):
             raise ServiceValidationError("vetoed")
         if sim.auto.state.get("vehicle") == session.vehicle:
@@ -682,3 +684,133 @@ async def test_extension_respects_budget_and_reports_specific_reason(sim):
     assert "מגבלה חודשית" in sim.send.await_args.args[2]["message"]
     await sim.at(EXTEND + MINUTE, SESSION)
     sim.c.change.assert_awaited_once()
+
+
+async def _fail_extension(sim):
+    sim.reply = HomeAssistantError("provider details must stay private")
+    await sim.at(PROMPT, SESSION)
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.status == "blocked"
+    assert sim.send.await_count == 2
+    assert sim.send.await_args.args[2]["title"] == "Cello · נדרשת בדיקה"
+    assert "15:00" in sim.send.await_args.args[2]["message"]
+    assert "provider details" not in repr(sim.send.await_args)
+
+
+async def test_alert_suppression_is_per_session_durable_and_only_after_success(sim):
+    await _fail_extension(sim)
+    assert sim.auto.manages(CAR, SESSION)
+    assert not sim.auto.manages(CAR, replace(SESSION, id=999))
+    assert not sim.auto.manages(CAR, FINAL)
+    assert not sim.auto.manages("other", SESSION)
+    await sim.boot()
+    await sim.at(EXTEND + MINUTE, SESSION)
+    assert sim.auto.manages(CAR, SESSION)
+    assert sim.send.await_count == 2 and len(sim.writes) == 1
+
+
+async def test_failed_push_leaves_fallback_warning_enabled(sim):
+    sim.send.side_effect = [None, HomeAssistantError("offline")]
+    await _fail_extension(sim)
+    assert not sim.auto.manages(CAR, SESSION)
+    sim.c.update_warnings.assert_called_once_with(sim.c.data)
+    await sim.boot()
+    assert not sim.auto.manages(CAR, SESSION)
+
+
+async def test_early_alert_keeps_expiry_fallback(sim):
+    sim.c.stats.rates.return_value = []
+    await sim.at(PROMPT, SESSION)
+    assert sim.auto.status == "blocked"
+    assert not sim.auto.manages(CAR, SESSION)
+    sim.c.change.assert_not_awaited()
+
+
+async def test_verified_renewal_sends_one_success_with_end_time_and_same_tag(sim):
+    sim.reply = {"verified": True, "app_verified": True, "vehicle": CAR, "parking": FINAL.summary()}
+    await sim.at(PROMPT, SESSION)
+    tag = sim.send.await_args.args[2]["data"]["tag"]
+    await sim.at(EXTEND, SESSION)
+    await sim.at(EXTEND + MINUTE, FINAL)
+    assert sim.send.await_count == 2
+    success = sim.send.await_args.args[2]
+    assert success["title"] == "Cello · החניה הוארכה"
+    assert "18:00" in success["message"] and success["data"]["tag"] == tag
+    assert "actions" not in success["data"]
+    sim.c.client.active.assert_not_awaited()
+    sim.c.client.app_active.assert_not_awaited()
+
+
+@pytest.mark.parametrize("same", [False, True])
+async def test_verified_later_coverage_is_accurate_once_and_never_retries(sim, same):
+    await _fail_extension(sim)
+    tag = sim.send.await_args.args[2]["data"]["tag"]
+    await sim.at(EXTEND + MINUTE, SESSION)
+    await sim.at(END)
+    updated = FINAL if same else replace(FINAL, id=123, start=END + timedelta(seconds=3))
+    if not same:
+        await sim.at(END, updated)
+        sim.c.client.app_active.assert_not_awaited()
+    check = END + MINUTE
+    sim.c.client.active.side_effect = lambda: list(sim.c.data)
+    sim.c.client.app_active.side_effect = [
+        CelloError("offline"),
+        [],
+        [SESSION],
+        [replace(updated, server_time=check)],
+    ]
+    for _ in range(3):
+        await sim.at(check, updated)
+        sim.c.observe_coverage.assert_not_called()
+        assert sim.send.await_count == 2
+    await sim.at(check, updated)
+    sim.c.observe_coverage.assert_called_once_with(sim.c.data[0], same_session=same)
+    sim.c.journal.record.assert_called_with("auto_extended_late" if same else "auto_follow_on")
+    message = sim.send.await_args.args[2]
+    assert ("נמצאה חניה חדשה" in message["title"]) is not same
+    assert "18:00" in message["message"] and message["data"]["tag"] == tag
+    assert "אוטומטית" not in repr(message)
+    await sim.at(check + MINUTE, updated)
+    assert sim.send.await_count == 3
+    assert sim.c.client.app_active.await_count == sim.c.client.active.await_count == 4
+    assert len(sim.writes) == 1
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        replace(FINAL, id=43, start=EXTEND - MINUTE),
+        replace(FINAL, id=43, start=END, city_id=100),
+        replace(FINAL, id=43, start=END, zone_id=100),
+        replace(FINAL, id=43, start=END, vehicle="other"),
+        replace(FINAL, id=43, start=END, end=END + MINUTE),
+        replace(FINAL, start=END),
+    ],
+)
+async def test_later_unrelated_coverage_does_not_replace_block_notice(sim, candidate):
+    await _fail_extension(sim)
+    await sim.at(END + MINUTE, candidate)
+    sim.c.client.active.assert_not_awaited()
+    sim.c.client.app_active.assert_not_awaited()
+    sim.c.observe_coverage.assert_not_called()
+    assert sim.send.await_count == 2 and len(sim.writes) == 1
+
+
+async def test_expired_followup_or_verified_manual_action_keeps_its_own_status(sim):
+    await _fail_extension(sim)
+    sim.c.client.active.side_effect = sim.c.client.app_active.side_effect = lambda: list(sim.c.data)
+    sim.c.observe_coverage.return_value = False
+    await sim.at(END, FINAL)
+    assert sim.send.await_count == 2
+    sim.c.observe_coverage.assert_called_once_with(sim.c.data[0], same_session=True)
+    sim.c.observe_coverage.return_value = True
+    await sim.at(END + MINUTE, FINAL)
+    assert sim.send.await_count == 2 and len(sim.writes) == 1
+
+
+async def test_followup_expires_without_reactivation(sim):
+    await _fail_extension(sim)
+    await sim.at(END + 6 * MINUTE, FINAL)
+    sim.c.client.active.assert_not_awaited()
+    sim.c.client.app_active.assert_not_awaited()
+    assert sim.send.await_count == 2 and len(sim.writes) == 1

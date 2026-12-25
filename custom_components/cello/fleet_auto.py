@@ -24,6 +24,7 @@ from .automatic import (
 )
 
 if TYPE_CHECKING:
+    from .api import Parking
     from .coordinator import CelloCoordinator
 
 
@@ -158,8 +159,8 @@ class FleetAuto:
     def can_skip(self) -> bool:
         return self.selected.can_skip
 
-    def manages(self, vehicle: str) -> bool:
-        return not self._failed and vehicle in self._autos and self._autos[vehicle].manages(vehicle)
+    def manages(self, vehicle: str, parking: Parking | None = None) -> bool:
+        return not self._failed and vehicle in self._autos and self._autos[vehicle].manages(vehicle, parking)
 
     async def _calendar(self, day: date) -> frozenset[date]:
         return await self._idle._calendar(day)

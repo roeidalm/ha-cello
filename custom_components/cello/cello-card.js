@@ -357,18 +357,29 @@ class CelloParkingCard extends HTMLElement {
       this.paint();
     }
   }
+  verificationMessage() {
+    const status = this.sensor("last_verification");
+    const last = this.attrs("sensor.cello_last_verification");
+    if (last.vehicle && last.vehicle !== this.vehicle) return "";
+    if (status === "unverified" && last.covered_until) {
+      const current = this.sessions.find((s) => s.vehicle === this.vehicle);
+      if (!this.active || !current || current.session_id !== last.covered_session ||
+          current.ends !== last.covered_until || Date.parse(current.ends) <= Date.now()) return "";
+      const label = last.same_session ? "שעת הסיום עודכנה" : "נמצאה חניה חדשה";
+      return `<p class="check">${icon("check-decagram-outline")}${label} · אומתה מול Cello עד ${clock(current.ends)}</p>`;
+    }
+    const verification = {
+      verified: "אומת מול Cello",
+      checking: "בודק מול Cello",
+      unverified: last.detail ? esc(last.detail) : "הפעולה לא אומתה. יש לבדוק ב־Cello",
+      confirmation_required: "נדרש אישור נוסף",
+    }[status];
+    return verification ? `<p class="check ${status === "unverified" ? "warn" : ""}">${icon(status === "verified" ? "check-decagram-outline" : "information-outline")}${verification}${last.checked_at ? " · " + clock(last.checked_at) : ""}</p>` : "";
+  }
   paint() {
     if (!this.ha) return;
     const now = new Date();
     const vehicle = this.vehicle;
-    const status = this.sensor("last_verification");
-    const last = this.attrs("sensor.cello_last_verification");
-    const verification = {
-      verified: "אומת מול Cello",
-      checking: "בודק מול Cello",
-      unverified: "הפעולה לא אומתה. יש לבדוק ב־Cello",
-      confirmation_required: "נדרש אישור נוסף",
-    }[status];
     const date = fmt(now, { weekday: "long", day: "numeric", month: "long" });
     const focus = this.root.activeElement;
     this.page.innerHTML = `<header><div><p class="date">${date}</p><h1>החניה שלי</h1></div>
@@ -378,7 +389,7 @@ class CelloParkingCard extends HTMLElement {
       <div class="grid">
         <div class="column">
           <section class="live">${this.live()}
-            ${verification && (!last.vehicle || last.vehicle === vehicle) ? `<p class="check ${status === "unverified" ? "warn" : ""}">${icon(status === "verified" ? "check-decagram-outline" : "information-outline")}${verification}${last.checked_at ? " · " + clock(last.checked_at) : ""}</p>` : ""}
+            ${this.verificationMessage()}
             ${btn("journal", "יומן פעולות וחיבור" + icon("chevron-left"), "history", "flat log-link")}
           </section>
           <section>${this.renewal()}</section>

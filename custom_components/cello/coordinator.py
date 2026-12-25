@@ -17,14 +17,23 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError, 
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import ISRAEL, AuthError, CelloClient, CelloError, ConfirmationNeeded, Locations, Parking
+from .api import (
+    ISRAEL,
+    AuthError,
+    CelloClient,
+    CelloError,
+    ConfirmationNeeded,
+    ExtensionIssue,
+    Locations,
+    Parking,
+)
 from .availability import availability
 from .const import DEFAULT_WARNING, DOMAIN, POLL_SECONDS
 from .fleet import Fleet
 from .fleet_auto import FleetAuto
 from .history import DailyStats
 from .hours import window
-from .journal import Journal
+from .journal import EXTENSION_REASONS, Journal
 from .planner import Planner
 from .preferences import Preferences, SpendingBlocked
 from .simulation import ParkingSimulation
@@ -37,6 +46,17 @@ type StartTerms = tuple[datetime, float, int]
 STOP_WINDOW = 60
 OFFER_WINDOW = 90
 STALE_START = "שעות התשלום או התעריף השתנו או לא אומתו. יש לבדוק שוב את פרטי החניה לפני ההפעלה."
+
+
+class ExtensionNotVerified(HomeAssistantError):
+    """Safe diagnostic for a submitted extension whose effect could not be confirmed."""
+
+    def __init__(self, reason: str, code: int | None = None) -> None:
+        self.event = f"extension_{reason}"
+        self.parking_reason = EXTENSION_REASONS[reason]
+        if code is not None:
+            self.parking_reason += f" (קוד {code})"
+        super().__init__(self.parking_reason + " יש לבדוק את החניה ב־Cello לפני ניסיון נוסף.")
 
 
 def _start_terms(args: dict) -> StartTerms | None:
@@ -125,6 +145,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self._cancel_timer: Callable[[], None] | None = None
         self._completed: dict[tuple[str, str], float] = {}
         self._cooldown: dict[str, float] = {}
+        self._verified_permits: dict[str, tuple] = {}
 
     @property
     def selected(self) -> Parking | None:
@@ -182,7 +203,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         nearing = {
             p.id: p.end.isoformat()
             for p in sessions
-            if 0 < p.minutes <= self.warning and not self.auto.manages(p.vehicle)
+            if 0 < p.minutes <= self.warning and not self.auto.manages(p.vehicle, p)
         }
         for pid, end in self._warned.items():
             if nearing.get(pid) != end:
@@ -474,6 +495,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         approval: StopRequest | None = None,
         user_id: str | None = None,
         guard: Callable[[Parking | None], bool] | None = None,
+        notification_source: str | None = None,
     ) -> dict:
         """Reject duplicate, ambiguous, stale and unconfirmed actions."""
         if args.get("confirm") is not True:
@@ -502,7 +524,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             async with self._lock:
                 self.fleet.authorize(vehicle, actor)
                 return await self._change_locked(
-                    action, args, vehicle, city, zone, shown, approval, user_id, guard
+                    action, args, vehicle, city, zone, shown, approval, user_id, guard, notification_source
                 )
         except AuthError as err:
             await self.journal.failed(auth=True)
@@ -520,7 +542,44 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             self._changing.discard(vehicle)
 
     @callback
-    def _result(self, action: str, vehicle: str, status: str) -> None:
+    def observe_coverage(self, p: Parking, *, same_session: bool) -> bool:
+        """Report a fresh dual-read observation without recasting it as a verified action."""
+        car = p.vehicle
+        if (
+            car in self._changing
+            or not self.last_update_success
+            or [_identity(r) for r in self.data or [] if r.vehicle == car] != [_identity(p)]
+            or self._verified_permits.get(car) == _identity(p)
+        ):
+            return False
+        self._verified_permits[car] = _identity(p)
+        last = self.last_result
+        if (
+            last.get("vehicle") == car
+            and last.get("action") == "extend_parking"
+            and last.get("status") == "unverified"
+        ):
+            self.last_result = {
+                **last,
+                "covered_session": p.id,
+                "covered_until": p.end.isoformat(),
+                "observed_at": datetime.now(UTC).isoformat(),
+                "same_session": same_session,
+            }
+            self.async_update_listeners()
+        return True
+
+    @callback
+    def _result(
+        self,
+        action: str,
+        vehicle: str,
+        status: str,
+        source: str | None = None,
+        issue: ExtensionNotVerified | None = None,
+    ) -> None:
+        if issue:
+            self.journal.record(issue.event)
         self.journal.record(f"{action}_{status}")
         self.last_result = {
             "action": action,
@@ -528,6 +587,8 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             "status": status,
             "checked_at": datetime.now(UTC).isoformat(),
         }
+        if issue:
+            self.last_result["detail"] = issue.parking_reason
         if status == "confirmation_required":
             self._offer_results[vehicle] = self.last_result
         self.async_update_listeners()
@@ -536,6 +597,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 "cello_parking_result",
                 {
                     "config_entry_id": self.entry.entry_id,
+                    **({"notification_source": source} if source else {}),
                     **self.last_result,
                 },
             )
@@ -558,7 +620,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             raise ServiceValidationError(STALE_START)
 
     async def _change_locked(
-        self, action, args, vehicle, city, zone, shown, approval, user_id, guard
+        self, action, args, vehicle, city, zone, shown, approval, user_id, guard, notification_source
     ) -> dict:
         if monotonic() < max(self._cooldown.get(vehicle, 0), self._completed.get((action, vehicle), 0)):
             raise ServiceValidationError("Recent parking request. Check the refreshed state before retrying")
@@ -647,28 +709,59 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self._cooldown[vehicle] = monotonic() + 60
         self._result(action, vehicle, "checking")
         try:
-            result = await self._send_and_verify(action, vehicle, city, zone, before, code, user_id, expected)
+            result = await self._send_and_verify(
+                action,
+                vehicle,
+                city,
+                zone,
+                before,
+                code,
+                user_id,
+                expected,
+                recheck=notification_source == "renewal",
+            )
         except ServiceValidationError:
             self._result(action, vehicle, "confirmation_required")
             raise
-        except (CelloError, HomeAssistantError, asyncio.CancelledError):
-            self._result(action, vehicle, "unverified")
+        except (CelloError, HomeAssistantError, asyncio.CancelledError) as exc:
+            issue = exc if isinstance(exc, ExtensionNotVerified) else None
+            self._result(action, vehicle, "unverified", notification_source, issue)
             raise
-        self._result(action, vehicle, "verified")
+        self._result(action, vehicle, "verified", notification_source)
         await self.journal.connected(self.data)
         await self.stats.update(self.client, self.data, self.city_id, self.zone_id, self.schedules)
         self.async_update_listeners()
         return result
 
-    async def _send_and_verify(self, action, vehicle, city, zone, before, code, user_id, expected) -> dict:
+    async def _send_and_verify(
+        self, action, vehicle, city, zone, before, code, user_id, expected, *, recheck=False
+    ) -> dict:
+        def keys(rows):
+            return sorted(_identity(p) for p in rows if p.vehicle == vehicle)
+
         error = None
+        reply = None
         try:
-            await self.client.change(action, vehicle, city, zone, before, code)
+            reply = await self.client.change(action, vehicle, city, zone, before, code)
         except CelloError as err:
             error = err
         after, app = await asyncio.gather(
             self.client.active(), self.client.app_active(), return_exceptions=True
         )
+        if (
+            recheck
+            and action == "extend_parking"
+            and error is None
+            and isinstance(after, list)
+            and isinstance(app, list)
+            and (keys(after) == [_identity(before)] or keys(app) == [_identity(before)])
+        ):
+            # A successful POST can precede a change in one or both read models.
+            # Repeat only the two reads. A second parking request could charge twice.
+            await asyncio.sleep(2)
+            after, app = await asyncio.gather(
+                self.client.active(), self.client.app_active(), return_exceptions=True
+            )
         if isinstance(error, AuthError):
             raise error
         for view in (after, app):
@@ -681,13 +774,14 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             if not isinstance(after, list):
                 await self.journal.failed()
             self.async_set_update_error(UpdateFailed("Could not verify both Cello views"))
+            if action == "extend_parking":
+                raise ExtensionNotVerified("unavailable")
             raise HomeAssistantError("Parking result unknown. Check Cello before retrying")
-
-        def keys(rows):
-            return sorted(_identity(p) for p in rows if p.vehicle == vehicle)
 
         if keys(after) != keys(app):
             self.async_set_update_error(UpdateFailed("Cello account and session views disagree"))
+            if action == "extend_parking":
+                raise ExtensionNotVerified("disagree")
             raise HomeAssistantError("Parking result unverified. Check Cello before retrying")
         self.async_set_updated_data(after)
         self.update_warnings(after)
@@ -738,8 +832,22 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 )
             )
         if not verified:
+            if action == "extend_parking":
+                if isinstance(error, ExtensionIssue):
+                    raise ExtensionNotVerified(error.reason, error.code)
+                if error:
+                    raise ExtensionNotVerified("request")
+                if keys(after) != [_identity(before)]:
+                    raise ExtensionNotVerified("changed")
+                if type(reply) is int and reply in (1, 10):
+                    raise ExtensionNotVerified("pending" if reply == 1 else "progress", reply)
+                raise ExtensionNotVerified("unchanged")
             reason = str(error) if error else "Cello has not confirmed the new state"
             raise HomeAssistantError(f"{reason}. Check parking before retrying")
+        if current:
+            self._verified_permits[vehicle] = _identity(current[0])
+        else:
+            self._verified_permits.pop(vehicle, None)
         self._cooldown.pop(vehicle, None)
         self._completed[(action, vehicle)] = monotonic() + 60
         return {

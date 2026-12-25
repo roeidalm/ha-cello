@@ -11,7 +11,7 @@ import pytest
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.cello import automatic, coordinator, fleet_auto, planner
-from custom_components.cello.api import ISRAEL, CelloClient, ConfirmationNeeded, Parking
+from custom_components.cello.api import ISRAEL, CelloClient, CelloError, ConfirmationNeeded, Parking
 
 A, B = "00001001", "00002001"
 OWNER = "owner"
@@ -223,6 +223,14 @@ async def test_two_parallel_prompts_approved_and_default_renewal_verified_indivi
     assert sim.api.app_active.await_count == sim.api.active.await_count == 4
     assert sim.a.status == sim.b.status == "monitoring"
     assert all(p.end == CLOSE for p in sim.c.data)
+    successes = [c.args[2] for c in sim.send.await_args_list if c.args[2]["title"] == "Cello · החניה הוארכה"]
+    assert len(successes) == 2 and all("18:00" in message["message"] for message in successes)
+    assert {s["data"]["tag"] for s in successes} == {p["data"]["tag"] for p in prompts}
+    events = [
+        c.args[1] for c in sim.c.hass.bus.async_fire.call_args_list if c.args[0] == "cello_parking_result"
+    ]
+    assert {e["vehicle"] for e in events} == {A, B}
+    assert all(e["notification_source"] == "renewal" for e in events)
     await sim.boot()
     assert sim.api.change.await_count == 2
 
@@ -401,3 +409,54 @@ async def test_plan_notifications_disambiguate_matching_suffixes(sim):
     assert len(set(messages)) == 2
     assert all(any(car[-4:] in msg for msg in messages) for car in (A, B))
     sim.api.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("phone_error", [False, True])
+async def test_only_failed_safety_notification_triggers_fallback_for_the_same_session(sim, phone_error):
+    await sim.a.enable(OWNER)
+    await sim.drain()
+    await sim.at(ASK, [SESSIONS[0]])
+    sim.api.change.side_effect = CelloError("private details")
+    if phone_error:
+        sim.send.side_effect = HomeAssistantError("mobile service error")
+    await sim.at(DUE, [SESSIONS[0]])
+    assert sim.a.status == "blocked"
+    sim.c.update_warnings(sim.c.data)
+    sim.c.update_warnings(sim.c.data)
+    assert sim.send.await_count == 2
+    assert "private details" not in repr(sim.send.await_args)
+    events = [
+        c.args
+        for c in sim.c.hass.bus.async_fire.call_args_list
+        if c.args[0] in ("cello_parking_result", "cello_expiring_soon")
+    ]
+    results = [d for name, d in events if name == "cello_parking_result"]
+    warnings = [d for name, d in events if name == "cello_expiring_soon"]
+    assert len(results) == 1 and results[0]["notification_source"] == "renewal"
+    assert len(warnings) == int(phone_error)
+    assert sim.fleet.manages(A, sim.c.data[0]) is not phone_error
+    assert not sim.fleet.manages(B, SESSIONS[1])
+    assert not sim.fleet.manages(A, replace(SESSIONS[0], id=88))
+    sim.api.change.assert_awaited_once()
+
+
+async def test_confirmed_follow_on_updates_status_without_a_second_parking_result(sim):
+    await sim.a.enable(OWNER)
+    await sim.drain()
+    await sim.at(ASK, [SESSIONS[0]])
+    sim.api.change.side_effect = CelloError("private details")
+    await sim.at(DUE, [SESSIONS[0]])
+    await sim.at(END)
+    updated = replace(FINAL[0], id=71, start=END + timedelta(seconds=3))
+    await sim.at(END, [updated])
+    assert sim.send.await_count == 2
+    await sim.at(END + timedelta(minutes=1), [updated])
+    await sim.at(END + timedelta(minutes=2), [updated])
+    assert sim.send.await_count == 3
+    assert sim.send.await_args.args[2]["title"] == "Cello · נמצאה חניה חדשה"
+    results = [
+        c.args[1] for c in sim.c.hass.bus.async_fire.call_args_list if c.args[0] == "cello_parking_result"
+    ]
+    assert len(results) == 1 and results[0]["status"] == "unverified"
+    assert sim.a.status == "monitoring"
+    sim.api.change.assert_awaited_once()

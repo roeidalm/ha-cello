@@ -4,7 +4,14 @@ import aiohttp
 import pytest
 from aioresponses import aioresponses
 
-from custom_components.cello.api import AuthError, CelloClient, CelloError, ConfirmationNeeded, Parking
+from custom_components.cello.api import (
+    AuthError,
+    CelloClient,
+    CelloError,
+    ConfirmationNeeded,
+    ExtensionIssue,
+    Parking,
+)
 from custom_components.cello.const import APP_VERSION, BASE_URL
 
 PHONE = "0500000000"
@@ -396,3 +403,33 @@ async def test_parking_replies_cannot_echo_credentials(http, client, caplog, con
     assert isinstance(exc.value, ConfirmationNeeded) is confirmation
     assert not any(secret in repr(exc.value) + caplog.text for secret in (*secret_values, "75319"))
     assert len(requests(http)) == 1
+
+
+@pytest.mark.parametrize(
+    "http_status,data,kind,code",
+    [
+        (503, {}, "http", 503),
+        (200, {"Status": 500}, "provider", 500),
+        (200, {"Status": 200, "StatusPark": -1}, "park", -1),
+        (200, {"Status": 200, "StatusPark": 11}, "free", 11),
+        (200, {"Status": 200, "StatusPark": 123456}, "park", None),
+        (200, {"Status": 200}, "no_session", None),
+    ],
+)
+async def test_provider_diagnostics_exclude_private_message_and_confirmation(
+    http, client, http_status, data, kind, code
+):
+    data.update(Message="private" + str(SECRETS), ConfirmCode="654321")
+    http.post(PARKING + "ExtendParking", status=http_status, payload=data)
+    with pytest.raises(ExtensionIssue) as exc:
+        await client.change("extend_parking", ROW["CarNumber"], 4, 9, Parking.parse(ROW))
+    assert (exc.value.reason, exc.value.code) == (kind, code)
+    assert "private" not in repr(exc.value) and "654321" not in repr(vars(exc.value))
+    assert len(requests(http)) == 1
+
+
+@pytest.mark.parametrize("status", [1, 10])
+async def test_extension_reply_is_diagnostic_not_a_verified_result(http, client, status):
+    http.post(PARKING + "ExtendParking", payload={"Status": 200, "StatusPark": status, "Message": "private"})
+    result = await client.change("extend_parking", ROW["CarNumber"], 4, 9, Parking.parse(ROW))
+    assert result == status and len(requests(http)) == 1

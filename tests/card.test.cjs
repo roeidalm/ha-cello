@@ -783,3 +783,20 @@ test("personal default fills an empty form without changing the household select
   assert.equal(card.draft.vehicle, firstCar);
   assert.equal(card.draft.auto_extend, false);
 });
+
+test("a subsequent permit has neutral wording and cannot verify a failed renewal", () => {
+  const card = dashboard();
+  const attrs = { vehicle: place.vehicle, detail: "בדיקה <נכשלה>" };
+  card.ha.states["sensor.cello_last_verification"] = { state: "unverified", attributes: attrs };
+  assert.match(card.verificationMessage(), /בדיקה &lt;נכשלה&gt;/);
+  Object.assign(attrs, { covered_until: next, covered_session: 38, same_session: false });
+  card.ha.states["binary_sensor.cello_parking_active"] = { state: "on" };
+  const permit = { vehicle: place.vehicle, session_id: 38, ends: next };
+  card.ha.states["sensor.cello_active_sessions"] = { attributes: { sessions: [permit] } };
+  assert.match(card.verificationMessage(), /נמצאה חניה חדשה.*08:00/);
+  assert.doesNotMatch(card.verificationMessage(), /הוארכה|נכשלה/);
+  attrs.same_session = true;
+  assert.match(card.verificationMessage(), /שעת הסיום עודכנה/);
+  permit.session_id++;
+  assert.equal(card.verificationMessage(), "");
+});
