@@ -63,6 +63,11 @@ class AutoButton(_DirectButton):
     """Local decisions only. These controls never send a stop request."""
 
     @property
+    def suggested_object_id(self) -> str:
+        """Keep the original entity IDs when labels describe a later opening."""
+        return self.key
+
+    @property
     def available(self) -> bool:
         auto = self.coordinator.auto
         if self.key == "skip_extension":

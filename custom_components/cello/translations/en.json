@@ -162,10 +162,10 @@
         "name": "Skip extension"
       },
       "schedule_tomorrow": {
-        "name": "Schedule tomorrow"
+        "name": "Schedule parking at the next paid opening"
       },
       "cancel_tomorrow": {
-        "name": "Cancel tomorrow"
+        "name": "Cancel the scheduled start at the next paid opening"
       }
     },
     "switch": {

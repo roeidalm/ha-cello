@@ -135,6 +135,32 @@ def window(parking: Parking, schedules: list[dict], *, excluded_dates: Collectio
     )
 
 
+def opening_after_close(
+    closes: datetime,
+    city: int,
+    zone: int,
+    tariff_id: int,
+    schedules: list[dict],
+    *,
+    excluded_dates: Collection[date] = (),
+) -> _Rate | None:
+    """Quote a dated offer. Only skip Saturday if absent from this tariff category."""
+    if closes.tzinfo is None:
+        return None
+    day = closes.astimezone(ISRAEL).date()
+    rows = _category(city, zone, tariff_id, schedules)
+    today = _rate(day, rows, excluded_dates)
+    if not today or today.tariff_id != tariff_id or today.closes != closes:
+        return None
+    following = day + timedelta(days=1)
+    if following in excluded_dates:
+        return None
+    # _rate validated every weekday mask. A listed but ambiguous Saturday must block the offer.
+    if following.weekday() == 5 and not any(row["DaysOfWeek"] & 64 for row in rows):
+        following += timedelta(days=1)
+    return _rate(following, rows, excluded_dates)
+
+
 def valid_start(
     now: datetime,
     city: int,
@@ -144,6 +170,7 @@ def valid_start(
     schedules: list[dict],
     *,
     excluded_dates: Collection[date] = (),
+    expected_opening: datetime | None = None,
 ) -> bool:
     """Recheck a dated, previously approved start against fresh schedules."""
     if now.tzinfo is None or not _positive(price):
@@ -154,5 +181,6 @@ def valid_start(
         today
         and today.tariff_id == tariff_id
         and today.price == price
+        and (expected_opening is None or today.opens == expected_opening)
         and today.opens <= local < min(today.closes, today.opens + timedelta(minutes=3))
     )

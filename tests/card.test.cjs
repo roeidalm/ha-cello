@@ -670,6 +670,30 @@ test("morning approval is bound to the visible car and the exact start time", as
   ]);
 });
 
+test("an opening after a weekend shows the approved date through confirmation", async () => {
+  const { card, states, profiles, calls } = garage();
+  const sunday = "2030-02-10T08:00:00+02:00";
+  card.plans = [];
+  states["select.cello_vehicle"].state = secondCar;
+  profiles[secondCar] = { enabled: true, status: "offer", tomorrow_at: sunday, tomorrow_price: 3 };
+  const offer = card.renewal();
+  assert.match(offer, /data-do="approveTomorrow"/);
+  await card.action("approveTomorrow", secondCar);
+  assert.deepEqual(calls, []);
+  const review = card.html;
+  let notice;
+  card.notice = (message) => { notice = message; };
+  await card.action("payTomorrow");
+  profiles[secondCar].status = "scheduled";
+  for (const text of [offer, review, notice, card.renewal(), card.scheduleList()]) {
+    assert.match(text, /10\.2.*08:00/s);
+    assert.doesNotMatch(text, /מחר/);
+  }
+  assert.deepEqual(calls, [
+    ["renewal_action", { vehicle: secondCar, action: "tomorrow", expected_at: sunday, confirm: true }],
+  ]);
+});
+
 test("a Cello offer for another vehicle never exposes a paid approval", async () => {
   const { card, states } = garage();
   states["button.cello_review_offer"] = { state: "unknown" };

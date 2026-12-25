@@ -2403,13 +2403,15 @@ class CelloParkingCard extends HTMLElement {
           "payTomorrow",
           "אישור תזמון בתשלום",
         );
-      case "payTomorrow":
+      case "payTomorrow": {
         if (this.morning !== JSON.stringify([this.vehicle, this.auto])) throw Error("הפרטים השתנו.");
+        const opening = this.auto.tomorrow_at;
         this.morning = null;
         await this.respondToRenewal(this.vehicle, "tomorrow");
         this.dialog.close();
-        this.notice("ההפעלה למחר נקבעה");
+        this.notice("נקבעה הפעלה ל" + momentLabel(opening));
         return;
+      }
       case "cancelTomorrow":
         await this.respondToRenewal(id, "cancel");
         this.notice("לא תופעל חניה בהצעת הבוקר");

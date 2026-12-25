@@ -932,3 +932,118 @@ async def test_followup_expires_without_reactivation(sim):
     sim.c.client.active.assert_not_awaited()
     sim.c.client.app_active.assert_not_awaited()
     assert sim.send.await_count == 2 and len(sim.writes) == 1
+
+
+FRIDAY_CLOSE = MORNING.replace(hour=15, minute=30)
+FRIDAY_FINAL = replace(TOMORROW, end=FRIDAY_CLOSE)
+SUNDAY = MORNING.replace(hour=7, minute=30) + timedelta(days=2)
+
+
+@pytest.mark.parametrize("mode", ["final", "reminded", "skipped", "late_wake"])
+async def test_weekend_closing_offer_once_without_payment(sim, mode):
+    if mode == "final":
+        await sim.at(FRIDAY_CLOSE - 30 * MINUTE, FRIDAY_FINAL)
+    else:
+        early = replace(FRIDAY_FINAL, end=FRIDAY_CLOSE - 30 * MINUTE + timedelta(seconds=35))
+        await sim.at(early.end - 30 * MINUTE, early)
+        actions = sim.actions()
+        if mode == "skipped":
+            await sim.approve()
+            await sim.press(actions["skip"])
+        await sim.at(early.end - 5 * MINUTE, early)
+        assert sim.auto.status == ("skipped" if mode == "skipped" else "reminded")
+        assert "restart_approved" not in sim.saved
+        assert sim.timer.call_args.args[-1] == FRIDAY_CLOSE
+        await sim.press(actions["restart"])
+        if mode != "late_wake":
+            await sim.at(early.end)
+            assert sim.auto.status == "final"
+        sim.auto.close()
+        await sim.boot()
+    count = sim.send.await_count
+    await sim.at(FRIDAY_CLOSE)
+    assert sim.auto.status == "offer"
+    assert sim.timer.call_args.args[-1] == SUNDAY
+    assert sim.auto.attributes["tomorrow_at"] == SUNDAY.isoformat()
+    assert sim.auto.attributes["tomorrow_price"] == WEEK["HourPrice"]
+    assert sim.saved["tomorrow_id"] == WEEK["ID"]
+    assert set(sim.actions()) == {"tomorrow", "cancel"}
+    notice = sim.send.await_args.args[2]
+    assert all(text in notice["message"] for text in ("יום ראשון", "10.02", "07:30", "6.00", "ללא אישור"))
+    assert "ראשון" in notice["data"]["actions"][0]["title"] and "מחר" not in str(notice)
+    sim.c.journal.record.assert_called_with("auto_offer")
+    sim.c.planner.conflicts.assert_called_with(CAR, SUNDAY.date())
+    await sim.at(FRIDAY_CLOSE + MINUTE)
+    sim.auto.close()
+    await sim.boot()
+    await sim.at(SUNDAY - timedelta(days=1))
+    assert sim.send.await_count == count + 1
+    assert sim.auto.status == "offer"
+    await sim.at(SUNDAY)
+    sim.assert_no_attempts()
+
+
+@pytest.mark.parametrize("change", ["none", "earlier", "price", "conflict", "cancel"])
+async def test_explicit_sunday_consent_is_separate_from_skip_and_rechecked(sim, change):
+    early = replace(FRIDAY_FINAL, end=FRIDAY_CLOSE - 30 * MINUTE)
+    await sim.at(early.end - 30 * MINUTE, early)
+    await sim.press(sim.actions()["skip"])
+    await sim.at(early.end)
+    await sim.at(FRIDAY_CLOSE)
+    await sim.press(sim.actions()["tomorrow"])
+    assert sim.auto.status == "scheduled"
+    await sim.at(SUNDAY - timedelta(days=1))
+    sim.assert_no_attempts()
+    if change == "earlier":
+        sim.c.client.tariffs.return_value = [FRIDAY, {**WEEK, "BeginAt": "07:29"}]
+    elif change == "price":
+        sim.c.client.tariffs.return_value = [FRIDAY, {**WEEK, "HourPrice": 9}]
+    elif change == "conflict":
+        sim.c.planner.conflicts.return_value = True
+    elif change == "cancel":
+        await sim.press(sim.actions()["cancel"])
+    await sim.at(SUNDAY)
+    await sim.at(SUNDAY + MINUTE)
+    if change == "none":
+        assert sim.writes == [
+            ("start_parking", {"confirm": True, "vehicle": CAR, "city_id": 7, "zone_id": 5})
+        ]
+    else:
+        sim.assert_no_attempts()
+
+
+@pytest.mark.parametrize("mode", ["departed", "already_planned", "disabled", "missing_rate", "holiday"])
+async def test_no_stale_or_conflicting_sunday_offer(sim, mode):
+    early = replace(FRIDAY_FINAL, end=FRIDAY_CLOSE - 28 * MINUTE)
+    await sim.at(early.end - 30 * MINUTE, early)
+    await sim.at(early.end - 5 * MINUTE, early)
+    if mode == "departed":
+        await sim.at(early.end - 2 * MINUTE)
+    elif mode == "disabled":
+        await sim.auto.disable(OWNER)
+    elif mode == "already_planned":
+        sim.c.planner.conflicts.side_effect = lambda vehicle, day: vehicle == CAR and day == SUNDAY.date()
+    elif mode == "missing_rate":
+        sim.c.client.tariffs.return_value = [FRIDAY]
+    elif mode == "holiday":
+        sim.auto._calendar.return_value = {SUNDAY.date()}
+    await sim.at(early.end)
+    await sim.at(FRIDAY_CLOSE)
+    count = sim.send.await_count
+    await sim.at(FRIDAY_CLOSE + MINUTE)
+    assert not sim.actions() and sim.auto.status not in ("offer", "scheduled")
+    assert sim.send.await_count == count
+    if mode == "already_planned":
+        sim.c.journal.record.assert_called_with("auto_covered")
+    sim.assert_no_attempts()
+
+
+async def test_failed_offer_push_leaves_dashboard_offer_without_resending(sim):
+    await sim.at(FRIDAY_CLOSE - 30 * MINUTE, FRIDAY_FINAL)
+    sim.send.side_effect = HomeAssistantError("offline")
+    await sim.at(FRIDAY_CLOSE)
+    assert sim.auto.status == "offer"
+    sim.c.journal.record.assert_called_with("auto_offer_failed")
+    await sim.at(FRIDAY_CLOSE + MINUTE)
+    assert sim.send.await_count == 2
+    sim.assert_no_attempts()

@@ -22,7 +22,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import slugify
 
 from .api import ISRAEL, CelloError, Parking
-from .hours import Window, valid_start, window
+from .hours import Window, opening_after_close, valid_start, window
 from .preferences import SpendingBlocked, _has_storage
 
 if TYPE_CHECKING:
@@ -34,6 +34,7 @@ ASK = timedelta(minutes=30)
 LEAD = timedelta(minutes=5)
 GRACE = timedelta(minutes=3)
 DAY = timedelta(days=1)
+WEEKDAYS = ("שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת", "ראשון")
 DASHBOARD = "/dashboard-cello/parking"
 PENDING = ("asking", "approved")
 NEXT = ("offer", "scheduled")
@@ -244,6 +245,8 @@ class AutoParking:
             "offer": "tomorrow_at",
             "final": "closes_at",
         }.get(self.status)
+        if self.status in ("reminded", "skipped") and self.state.get("follow_close"):
+            key = "closes_at"
         if key and self.state.get(key):
             target = self._time(key)
             if target > _now():
@@ -657,7 +660,7 @@ class AutoParking:
                 await self._require_admin(user_id)
                 await self.phone_for(user_id, self.state["phone"])
             if choice == "skip" and self.can_skip and _now() < self._time("ends"):
-                await self._save({**self.state, "status": "skipped", "nonce": None, "extends_at": None})
+                await self._retire_renewal("skipped")
                 self.c.journal.record("auto_skipped")
                 await self._notify(
                     "Cello · ההארכה בוטלה",
@@ -677,7 +680,7 @@ class AutoParking:
                 self.c.journal.record("auto_approved")
             elif choice == "tomorrow" and self.status == "offer" and _now() < self._time("tomorrow_at"):
                 if await self._tomorrow_covered():
-                    raise ServiceValidationError("כבר קיים תזמון למחר לרכב זה. ניתן לערוך אותו בלוח החניה.")
+                    raise ServiceValidationError("כבר קיים תזמון לרכב ביום זה. ניתן לערוך אותו בלוח החניה.")
                 await self._save({**self.state, "status": "scheduled", "nonce": uuid4().hex})
                 self.c.journal.record("auto_scheduled")
                 await self._notify(
@@ -735,6 +738,17 @@ class AutoParking:
             await self._notify(
                 "Cello · תזמון הבוקר בוטל", "נמצאה חניה חדשה לרכב. ההצעה הקודמת כבר אינה בתוקף."
             )
+        if (
+            self.status in ("reminded", "skipped")
+            and self.state.get("follow_close")
+            and (not p or self.state["key"] == _key(p))
+        ):
+            if now >= self._time("ends"):
+                # Natural expiry near closing. Retain location, never a renewal decision.
+                await self._save({**self.state, "status": "final", "nonce": uuid4().hex})
+            elif not p:
+                # The session disappeared early, e.g. the driver left.
+                await self._save({**self.state, "follow_close": False})
         if (
             self.status == "final"
             and now >= self._time("closes_at")
@@ -823,11 +837,23 @@ class AutoParking:
             async with self._dispatch:
                 await self._execute(p)
 
+    async def _retire_renewal(self, status: str) -> None:
+        state = {**self.state, "status": status, "nonce": None, "extends_at": None}
+        state.pop("restart_approved", None)
+        state.pop("restart_max", None)
+        if (
+            "plan_key" not in state
+            and state.get("closes_at")
+            and timedelta() < self._time("closes_at") - self._time("ends") <= ASK
+        ):
+            state["follow_close"] = True
+        await self._save(state)
+
     async def _remind(self, p: Parking) -> None:
         """Retire the action before notifying. No consent can be supplied by a late tap."""
         self._alerting = True
         try:
-            await self._save({**self.state, "status": "reminded", "nonce": None, "extends_at": None})
+            await self._retire_renewal("reminded")
             sent = await self._notify(
                 "Cello · תזכורת לסיום החניה",
                 f"החניה מסתיימת ב־{p.end:%H:%M}. לא התקבל אישור והחניה לא הוארכה. "
@@ -863,40 +889,74 @@ class AutoParking:
             }
         )
 
-    async def _tomorrow_covered(self) -> bool:
+    async def _tomorrow_covered(self, day: date | None = None) -> bool:
         """An explicit plan supersedes a pending offer, including a newly added weekly plan."""
-        if not self.c.planner.conflicts(self.state["vehicle"], self._time("tomorrow_at").date()):
+        if not self.c.planner.conflicts(self.state["vehicle"], day or self._time("tomorrow_at").date()):
             return False
-        await self._save({**self.state, "status": "skipped", "nonce": None, "tomorrow_at": None})
+        await self._save(
+            {**self.state, "status": "skipped", "nonce": None, "tomorrow_at": None, "follow_close": False}
+        )
         self.c.journal.record("auto_covered")
         await self._notify(
             "Cello · שעות התשלום הסתיימו",
-            "כבר קיים תזמון לרכב זה ביום הבא. ניתן לבדוק אותו בלוח החניה.",
+            "כבר קיים תזמון לרכב זה באותו יום. ניתן לבדוק אותו בלוח החניה.",
         )
         return True
 
     async def _end_day(self, now: datetime) -> None:
-        if now - self._time("closes_at") > timedelta(minutes=15):
+        closes = self._time("closes_at")
+        if now - closes > timedelta(minutes=15):
             await self._save({**self._base(), "status": "monitoring"})
             return
-        if not self.state.get("tomorrow_at"):
-            await self._save({**self.state, "status": "skipped", "nonce": None})
+        s = self.state
+        rate = None
+        if s.get("tomorrow_at") or s.get("follow_close") or closes.weekday() == 4:
+            rates = await self.c.client.tariffs(s["city"], s["zone"])
+            rate = opening_after_close(
+                closes,
+                s["city"],
+                s["zone"],
+                s["key"][6],
+                rates,
+                excluded_dates=await self._calendar(closes.date()),
+            )
+            if not self._started or self._disabling or not self.c.last_update_success:
+                return
+            if any(p.vehicle == s["vehicle"] and _key(p) != s["key"] for p in self.c.data):
+                return
+        if not rate:
+            await self._save(
+                {**s, "status": "skipped", "nonce": None, "tomorrow_at": None, "follow_close": False}
+            )
             await self._notify(
                 "Cello · שעות התשלום הסתיימו",
-                "לא נמצא מועד תשלום ודאי למחר. לא נקבעה הפעלה חדשה. יש לבדוק את השילוט.",
+                "לא ניתן לאמת את מועד הפתיחה הבא. לא נקבעה הפעלה חדשה. יש לבדוק את השילוט.",
             )
             return
-        if await self._tomorrow_covered():
+        t = rate.opens
+        if await self._tomorrow_covered(t.date()):
             return
-        t = self._time("tomorrow_at")
-        await self._save({**self.state, "status": "offer", "nonce": uuid4().hex})
-        self.c.journal.record("auto_offer")
-        await self._notify(
-            "Cello · שעות התשלום הסתיימו",
-            f"הרכב עדיין חונה באותו מקום? לתזמן הפעלה בתשלום למחר ב־{t:%H:%M} "
-            f"לפי {self.state['tomorrow_price']:.2f} ₪ לשעה? ללא אישור לא תופעל חניה.",
-            {"tomorrow": "כן, הרכב עדיין חונה. להפעיל מחר", "cancel": "לא לתזמן"},
+        # A veto of the expired renewal stays with that renewal. This is a new, dated decision.
+        self._veto = False
+        await self._save(
+            {
+                **s,
+                "status": "offer",
+                "nonce": uuid4().hex,
+                "follow_close": False,
+                "tomorrow_at": _iso(t),
+                "tomorrow_id": rate.tariff_id,
+                "tomorrow_price": rate.price,
+            }
         )
+        day = "שבת" if t.weekday() == 5 else f"יום {WEEKDAYS[t.weekday()]}"
+        sent = await self._notify(
+            "Cello · שעות התשלום הסתיימו",
+            f"הרכב עדיין חונה באותו מקום? לתזמן חניה ל{day} {t:%d.%m} ב־{t:%H:%M} "
+            f"במחיר {rate.price:.2f} ₪ לשעה? ללא אישור לא תופעל חניה.",
+            {"tomorrow": f"כן, לתזמן ל{day} ב־{t:%H:%M}", "cancel": "לא לתזמן"},
+        )
+        self.c.journal.record("auto_offer" if sent else "auto_offer_failed")
 
     async def _tomorrow(self, now: datetime) -> None:
         when = self._time("tomorrow_at")
@@ -953,7 +1013,14 @@ class AutoParking:
                     and not self.c.planner.conflicts(car, self._time("tomorrow_at").date())
                     and self._time("tomorrow_at") <= now < self._time("tomorrow_at") + GRACE
                     and valid_start(
-                        now, city, zone, s["tomorrow_id"], s["tomorrow_price"], rates, excluded_dates=excluded
+                        now,
+                        city,
+                        zone,
+                        s["tomorrow_id"],
+                        s["tomorrow_price"],
+                        rates,
+                        excluded_dates=excluded,
+                        expected_opening=self._time("tomorrow_at"),
                     )
                 )
             win = window(p, rates, excluded_dates=excluded)

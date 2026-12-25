@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from custom_components.cello.api import ISRAEL, Parking
-from custom_components.cello.hours import Window, valid_start, window
+from custom_components.cello.hours import Window, opening_after_close, valid_start, window
 
 THURSDAY = datetime(2030, 2, 7, 13, tzinfo=ISRAEL)
 OPENING = THURSDAY.replace(hour=9) + timedelta(days=1)
@@ -77,6 +77,32 @@ def test_no_saturday_is_not_an_implicit_permission_for_sunday():
     decision = window(friday, SCHEDULE)
     assert decision.final and decision.tomorrow is None
     assert decision.tomorrow_id is decision.tomorrow_price is None
+
+
+def test_friday_offer_uses_the_next_opening_in_the_original_category():
+    close = OPENING.replace(hour=15, minute=30)
+    sunday = opening_after_close(close, 7, 5, 42, SCHEDULE)
+    assert sunday and sunday.opens == OPENING.replace(hour=7, minute=30) + timedelta(days=2)
+    assert (sunday.tariff_id, sunday.price) == (41, 6.0)
+    saturday = {**FRIDAY, "ID": 45, "DaysOfWeek": 64}
+    paid = opening_after_close(close, 7, 5, 42, [*SCHEDULE, saturday])
+    assert paid and paid.tariff_id == 45 and paid.opens == OPENING + timedelta(days=1)
+    other = {**saturday, "CategoryTypeID": 6}
+    assert opening_after_close(close, 7, 5, 42, [*SCHEDULE, other]) == sunday
+    assert not opening_after_close(close - timedelta(minutes=1), 7, 5, 42, SCHEDULE)
+    for offset in (0, 1, 2):
+        excluded = {close.date() + timedelta(days=offset)}
+        assert not opening_after_close(close, 7, 5, 42, SCHEDULE, excluded_dates=excluded)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"HourPrice": 0}, {"EndAt": "unknown"}, {"DaysOfWeek": 128}, {"TypeID": 2}, {"DaysOfWeek": 1}],
+)
+def test_saturday_or_sunday_ambiguity_never_implies_a_free_day(changes):
+    close = OPENING.replace(hour=15, minute=30)
+    extra = {**FRIDAY, "ID": 45, "DaysOfWeek": 64, **changes}
+    assert not opening_after_close(close, 7, 5, 42, [*SCHEDULE, extra])
 
 
 def test_holiday_exceptions_block_automatic_actions():

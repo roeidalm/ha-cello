@@ -117,6 +117,7 @@ async def test_setup_and_services(tmp_path):
         client.geo_locations.assert_not_awaited()
         assert state("sensor.cello_auto_status") == "off"
         assert state("button.cello_schedule_tomorrow") == "unavailable"
+        assert state("button.cello_cancel_tomorrow") == "unavailable"
         assert state("sensor.cello_active_vehicle") == VEHICLE
         assert state("binary_sensor.cello_parking_active") == "on"
         parking = hass.states.get("binary_sensor.cello_parking_active")
