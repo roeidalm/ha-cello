@@ -433,12 +433,38 @@
       }
     },
     "check_location": {
-      "name": "Check iPhone parking zone",
-      "description": "Look up a recent iPhone location in Cello without changing parking.",
+      "name": "Check the parking zone using the HA tracker",
+      "description": "Check a recent Home Assistant tracker position with Cello. Parking stays unchanged.",
       "fields": {
         "config_entry_id": {
           "name": "Account",
           "description": "Required if several accounts are loaded."
+        },
+        "vehicle": {
+          "name": "Vehicle paired for detection"
+        },
+        "passive": {
+          "name": "Use an existing fix only",
+          "description": "Skip phone refresh requests and active permit checks."
+        }
+      }
+    },
+    "remember_zone": {
+      "name": "Remember a zone here",
+      "description": "Save a choice from the recent location check locally for future suggestions. Parking stays unchanged.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "location_token": {
+          "name": "Token from the latest location check"
+        },
+        "city_id": {
+          "name": "City ID"
+        },
+        "zone_id": {
+          "name": "Zone ID"
         }
       }
     },

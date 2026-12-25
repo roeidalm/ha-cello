@@ -468,6 +468,14 @@ async def _check_simulation(hass, entry, client, owner, action):
         details = await action("check_location", context=owner)
         assert details["status"] == "ambiguous" and len(details["candidates"]) == 2
         assert "latitude" not in str(details)
+        assert "suggestion" not in details
+        choice = dict(location_token=details["location_token"], city_id=4, zone_id=6)
+        assert await action("remember_zone", context=owner, **choice) == {"saved": True}
+        again = await action("check_location", context=owner, vehicle=sim.profile["vehicle"], passive=True)
+        assert again["suggestion"] == details["candidates"][1] and again["match"] is None
+        assert again["status"] == "ambiguous" and not messages
+        with pytest.raises(ServiceValidationError):
+            await action("remember_zone", context=owner, **choice)
         for kind in ("arrival", "departure"):
             outcome = await action("test_detection", context=owner, kind=kind)
             assert outcome == {"sent": True} and hass.states.get(status).state == "demo_" + kind

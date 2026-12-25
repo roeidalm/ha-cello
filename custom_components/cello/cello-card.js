@@ -66,6 +66,17 @@ function nextRate(p) {
 }
 const isoTime = (val) => (val?.includes("T") ? clock(val) : val?.slice(0, 5) || "—");
 const detectionSwitch = "switch.cello_parking_detection";
+const sameZone = (choice, candidate) =>
+  ok(choice?.city_id) &&
+  ok(choice.zone_id) &&
+  +choice.city_id === candidate?.city_id &&
+  +choice.zone_id === candidate.zone_id;
+function zoneChoices(result) {
+  if (!["matched", "ambiguous"].includes(result?.status) || !result.candidates?.length) return null;
+  const { candidates, location_token } = result;
+  const suggestion = candidates.find((c) => sameZone(result.suggestion, c));
+  return { candidates, location_token, suggestion };
+}
 const detectionText = {
   off: "כבוי",
   phone_missing: "אין חיבור לאייפון המקושר",
@@ -172,6 +183,7 @@ class CelloParkingCard extends HTMLElement {
       this.stopId = this.stopCar = this.stopExpiry = null;
       this.vehicleDraft = this.vehicleReview = this.renewalReview = this.morning = null;
       this.detectionCar = null;
+      this.locationCheck = this.nearby = null;
       this.report = this.limits = this.favorites = this.pendingLimits = this.removingFavorite = null;
       this.account = null;
       this.releaseDocument();
@@ -1229,8 +1241,11 @@ class CelloParkingCard extends HTMLElement {
     const result = await this.read("check_location");
     if (this.state(detectionSwitch) !== "on") return;
     const { status, candidates = [], active_match, active_candidate, registered, hours } = result;
+    const choices = zoneChoices(result);
+    this.locationCheck = choices;
+    const suggested = choices?.suggestion;
     const matched = status === "matched" && candidates.length === 1;
-    let body = result.accuracy_m ? summaryRow("דיוק המיקום באייפון", accuracy(result.accuracy_m)) : "";
+    let body = result.accuracy_m ? summaryRow("דיוק המיקום", accuracy(result.accuracy_m)) : "";
     if (!matched) {
       const explanation =
         status === "ambiguous"
@@ -1248,9 +1263,23 @@ class CelloParkingCard extends HTMLElement {
         body += '<p class="note">אומת מול שני מקורות ב־Cello. אין בכך אימות של המיקום ברחוב.</p>';
     }
     if (candidates.length)
-      body += matched ? "<h3>האזור לפי האייפון</h3>" : "<h3>אזורים אפשריים לפי האייפון</h3>";
-    for (const c of candidates)
-      body += `<article><strong>${esc(c.city)}</strong><p>${esc(c.zone)}</p></article>`;
+      body += matched ? "<h3>האזור לפי המיקום</h3>" : "<h3>אזורים אפשריים לפי המיקום</h3>";
+    const ordered = suggested ? [suggested, ...candidates.filter((c) => c !== suggested)] : candidates;
+    for (const c of ordered) {
+      const action =
+        c === suggested
+          ? "<span>מוצע לפי הבחירה הקודמת כאן</span>"
+          : choices?.location_token
+            ? btn(
+                "rememberZone",
+                "שמירה לפעם הבאה כאן",
+                "map-marker-plus-outline",
+                "flat",
+                `data-id="${candidates.indexOf(c)}"`,
+              )
+            : "";
+      body += `<article><strong>${esc(c.city)}</strong><p>${esc(c.zone)}</p>${action}</article>`;
+    }
     if (matched) {
       if (typeof active_match === "boolean")
         body += summaryRow("האזור בחניה הפעילה", active_match ? "תואם" : "שונה");
@@ -1263,9 +1292,23 @@ class CelloParkingCard extends HTMLElement {
     }
     this.show(
       "בדיקת מיקום",
-      body + '<p class="explain">הבדיקה לא משנה את החניה או את האזור שנבחר.</p>',
+      body +
+        (choices?.location_token
+          ? '<p class="explain">בדקו את השלט במקום. שמירת אזור לפעם הבאה לא תשנה את החניה.</p>'
+          : '<p class="explain">הבדיקה לא משנה את החניה או את האזור שנבחר.</p>'),
       btn("close", "סגירה", "", "primary"),
     );
+  }
+  async rememberZone(choices, candidate) {
+    if (this.state(detectionSwitch) !== "on" || !choices?.location_token || !candidate)
+      throw Error("יש לבדוק את המיקום מחדש.");
+    const { city_id, zone_id } = candidate;
+    const result = await this.read("remember_zone", {
+      location_token: choices.location_token,
+      city_id,
+      zone_id,
+    });
+    if (result?.saved !== true) throw Error("האזור לא נשמר. יש לבדוק את המיקום מחדש.");
   }
   scheduleList() {
     const plans = this.plans.filter((p) => p.vehicle === this.vehicle);
@@ -1390,7 +1433,7 @@ class CelloParkingCard extends HTMLElement {
       });
     }
     this.favorites = null;
-    await Promise.all([this.loadZones(), this.readFavorites()]);
+    await Promise.all([this.loadZones(), this.readFavorites(), this.readNearby()]);
     this.drawForm();
     if (kind === "tomorrow" && this.hasPlace()) {
       const info = await this.read("parking_availability", this.validatePlace());
@@ -1399,7 +1442,66 @@ class CelloParkingCard extends HTMLElement {
         throw Error("לא ניתן לאמת פתיחה למחר. בדקו את התאריך ואת שעות התשלום.");
       if (info.covered) return this.showAvailability(info);
     }
-    if (kind === "start") await this.checkLocation();
+    if (kind === "start") await this.checkInitialPlace();
+  }
+  async checkInitialPlace() {
+    // Do not cover a new suggestion with the old default's after-hours dialog.
+    const suggested = this.zoneHint()?.suggestion;
+    if (!suggested || sameZone(this.draft, suggested)) await this.checkLocation();
+  }
+  canSuggest() {
+    const d = this.draft;
+    return (
+      d?.kind === "start" &&
+      this.state(detectionSwitch) === "on" &&
+      ok(d.vehicle) &&
+      !this.otherOwner(d.vehicle) &&
+      !this.parked(d.vehicle)
+    );
+  }
+  async readNearby() {
+    this.nearby = null;
+    if (!this.canSuggest()) return;
+    const d = this.draft;
+    const { vehicle } = d;
+    try {
+      const choices = zoneChoices(await this.read("check_location", { vehicle, passive: true }));
+      if (choices && this.draft === d && vehicle === d.vehicle && this.canSuggest())
+        this.nearby = { ...choices, draft: d, vehicle };
+    } catch {
+      // Manual parking must remain available without the detector.
+    }
+  }
+  zoneHint() {
+    const hint = this.nearby;
+    if (hint && this.canSuggest() && hint.draft === this.draft && hint.vehicle === this.draft.vehicle)
+      return hint;
+  }
+  nearbyBar() {
+    const hint = this.zoneHint();
+    if (!hint) return "";
+    if (hint.failed) return '<p class="notice">האזור נבחר לטופס בלבד. השמירה למיקום הזה לא הצליחה.</p>';
+    const c = hint.suggestion;
+    if (!c)
+      return hint.location_token ? '<p class="nearby">בחירת אזור ש־Cello מציעה כאן תישמר לפעם הבאה.</p>' : "";
+    const selected = sameZone(this.draft, c);
+    const title = selected ? "האזור ששמרת כאן" : "מוצע לפי הבחירה הקודמת כאן";
+    const action = selected ? "" : btn("useZone", "בחירה באזור הזה", "map-marker-check-outline", "flat");
+    return `<div class="nearby"><strong>${title}</strong><p>${esc(c.city)} · ${esc(c.zone)}</p>
+      <small>בדקו את השלט במקום.</small>${action}</div>`;
+  }
+  async rememberChoice() {
+    const hint = this.zoneHint();
+    if (!hint?.location_token || !this.dialog.open || sameZone(this.draft, hint.suggestion)) return;
+    const candidate = hint.candidates.find((c) => sameZone(this.draft, c));
+    if (!candidate) return;
+    try {
+      await this.rememberZone(hint, candidate);
+      hint.suggestion = candidate;
+      hint.failed = false;
+    } catch {
+      hint.failed = true;
+    }
   }
   async readFavorites() {
     const d = this.draft;
@@ -1429,9 +1531,11 @@ class CelloParkingCard extends HTMLElement {
     return `<div class="favorites">${picker}${toggle}</div>`;
   }
   async chooseFavorite(id) {
-    const d = this.draft;
     if (+id === -1) return this.drawForm();
-    const f = this.favorites?.[+id];
+    return this.chooseSavedPlace(this.favorites?.[+id]);
+  }
+  async chooseSavedPlace(f) {
+    const d = this.draft;
     if (!f || !this.cities.some((c) => c.city_id === f.city_id))
       throw Error("המקום השמור אינו זמין. בחרו עיר ואזור מהרשימה.");
     this.unavailablePlace = null;
@@ -1440,6 +1544,7 @@ class CelloParkingCard extends HTMLElement {
     try {
       await this.loadZones(true);
       if (!this.hasPlace()) throw Error("האזור השמור השתנה ב־Cello. בחרו אזור מחדש.");
+      await this.rememberChoice();
     } catch (exc) {
       d.zone_id = "";
       throw exc;
@@ -1529,7 +1634,8 @@ class CelloParkingCard extends HTMLElement {
     if (!schedule) {
       this.show(
         title,
-        location +
+        this.nearbyBar() +
+          location +
           (this.otherOwner(d.vehicle)
             ? '<p class="explain">הרכב משויך למשתמש אחר.</p>'
             : this.parked(d.vehicle)
@@ -1592,16 +1698,19 @@ class CelloParkingCard extends HTMLElement {
     }
     d[el.name] = el.type === "checkbox" ? el.checked : el.value;
     if (el.name === "vehicle") {
-      if (this.favorites == null) await this.readFavorites();
+      await Promise.all([this.favorites == null && this.readFavorites(), this.readNearby()]);
       this.drawForm();
-      return this.checkLocation();
+      return this.checkInitialPlace();
     }
     if (el.name === "city_id" || el.name === "zone_id") {
       try {
         if (el.name === "city_id") {
           d.zone_id = "";
           await this.loadZones();
-        } else await this.loadRates();
+        } else {
+          await this.loadRates();
+          await this.rememberChoice();
+        }
       } finally {
         if (this.dialog.open) this.drawForm();
       }
@@ -1865,6 +1974,26 @@ class CelloParkingCard extends HTMLElement {
       case "favorite":
       case "removeFavorite":
         return this.changeFavorite(key === "removeFavorite");
+      case "rememberZone": {
+        const choices = this.locationCheck;
+        await this.rememberZone(choices, choices?.candidates[+id]);
+        if (!this.dialog.open || this.locationCheck !== choices) return;
+        this.locationCheck = null;
+        this.dialog.close();
+        this.notice("האזור נשמר להצעה הבאה כאן. החניה לא השתנתה.");
+        return;
+      }
+      case "useZone": {
+        const candidate = this.zoneHint()?.suggestion;
+        if (!candidate) throw Error("יש לבדוק את המיקום מחדש.");
+        await this.readNearby();
+        if (!this.dialog.open) return;
+        if (!sameZone(candidate, this.zoneHint()?.suggestion)) {
+          this.drawForm();
+          throw Error("הצעת האזור השתנתה. בדקו את השלט ובחרו אזור.");
+        }
+        return this.chooseSavedPlace(candidate);
+      }
       case "forgetFavorite": {
         const f = this.favorites[+id];
         const data = this.validatePlace();
@@ -1883,7 +2012,7 @@ class CelloParkingCard extends HTMLElement {
         if (state === "on")
           return this.confirm(
             "כיבוי זיהוי החניה",
-            "ההדמיה וההתראות שלה ייפסקו. החניה והתזמונים יישארו ללא שינוי.",
+            "ההדמיה וההתראות שלה ייפסקו, ובחירות האזור לפי מיקום יימחקו. החניה והתזמונים יישארו ללא שינוי.",
             "detectOff",
             "כיבוי ההדמיה",
           );
@@ -1893,6 +2022,7 @@ class CelloParkingCard extends HTMLElement {
           "הדמיית זיהוי חניה",
           summaryRow("רכב", esc(this.detectionCar)) +
             `<p>הזיהוי משתמש במיקום ובנתוני התנועה של האייפון. מדי פעם המיקום יישלח ל־Cello לבדיקת אזור החניה.</p>
+          <p class="note">בפתיחת טופס הפעלה נבדוק את המיקום הזמין ב־Home Assistant. בחירת אזור מתאים תישמר מקומית להצעה בביקור הבא.</p>
           <p class="note">הרכיב אינו שומר מסלול. זמני עדכון, מצב הזיהוי והמשוב עשויים להישמר בהיסטוריה של Home Assistant.</p>
           <p class="explain">תשובות ״כן״ ו״לא״ הן משוב בלבד. ההדמיה לא תפעיל, תאריך או תסיים חניה.</p>`,
           "detectOn",
@@ -2288,6 +2418,7 @@ details{padding-top:4px;border-top:1px solid var(--line)}summary{padding:12px 0;
 .log-link ha-icon:last-child{margin-inline-start:auto}.ledger{margin-top:10px;gap:8px;flex-wrap:wrap}.ledger button{padding:8px 6px;font-size:14px;flex:1 1 130px;gap:6px}
 .favorites,.range-filter,.expense-line,.expense-figure figcaption{display:flex;align-items:center;gap:10px;justify-content:space-between}
 .favorites{margin-bottom:12px}.favorites button{flex:none}.favorites select{color:var(--accent);border-color:var(--soft);background:var(--soft)}
+.nearby{padding:12px 14px;margin-bottom:14px;border-radius:12px;background:var(--soft);color:var(--accent);font-size:14px}.nearby p{color:var(--ink);margin:4px 0}.nearby .flat{background:transparent}
 .journal{list-style:none;margin:0;padding:0}.journal li{display:flex;gap:12px;align-items:flex-start;padding:12px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
 .journal small,.expense-line small{margin-top:3px}.journal li>span{color:var(--muted)}.journal .ok>span{color:var(--accent)}.journal .warning>span{color:var(--warning)}.journal .error>span{color:var(--red)}
 .caps{margin-top:18px}.periods button{padding:8px 4px}.range-filter{margin-bottom:14px}

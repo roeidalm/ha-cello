@@ -27,6 +27,7 @@ from .automatic import DASHBOARD
 from .availability import availability
 from .detection import ACTIVITY_AGE, GPS_AGE, MAX_ACCURACY, Detector
 from .geo import resolve_geo
+from .zone_memory import ZoneCheck, suggest
 
 ERRORS = (CelloError, HomeAssistantError, TimeoutError, OSError, ValueError)
 INVALID = ("unknown", "unavailable", "", None)
@@ -103,6 +104,8 @@ def _sources(hass, phone):
 
 def _summary(info):
     """Show what was resolved, never suggest that the street sign has been read."""
+    if choice := info.get("suggestion"):
+        return f"בפעם הקודמת בחרת כאן {choice['city']} · {choice['zone'][:110]}. יש לבדוק את השלט."
     if info["status"] == "ambiguous":
         labels = " / ".join(
             dict.fromkeys(f"{z['city']} · {z['zone'].split(' · ')[0][:20]}" for z in info["candidates"][:4])
@@ -136,6 +139,7 @@ class ParkingSimulation:
         self._started = False
         self._lock = asyncio.Lock()
         self._generation = 0
+        self._zone_check: ZoneCheck | None = None
         self._pending = None
         self._feedback = None
         self._timer = self._follow = None
@@ -182,6 +186,7 @@ class ParkingSimulation:
     @callback
     def _unbind(self):
         self._generation += 1
+        self._zone_check = None
         for cancel in self._subscriptions:
             cancel()
         self._subscriptions.clear()
@@ -286,6 +291,7 @@ class ParkingSimulation:
             "gps_at": gps.last_reported.isoformat() if fresh else None,
         }
         if allowed is False:
+            self._zone_check = None
             self.detector.reset()
             return "permission", None
         if (
@@ -295,10 +301,12 @@ class ParkingSimulation:
                 _number(lat) and _number(lon) and -90 <= lat <= 90 and -180 <= lon <= 180 and (lat or lon)
             )
         ):
+            self._zone_check = None
             return "waiting_gps", None
         if not _number(acc) or not 0 < acc <= MAX_ACCURACY:
+            self._zone_check = None
             return "poor_accuracy", None
-        return ("monitoring" if activity_ok else "waiting_activity"), {
+        fix = {
             "latitude": lat,
             "longitude": lon,
             "gps_at": gps.last_reported,
@@ -308,16 +316,24 @@ class ParkingSimulation:
             "activity": motion.state if activity_ok else None,
             "confidence": motion.attributes.get("confidence") if activity_ok else None,
         }
+        if self._zone_check and not self._zone_check.valid(fix, monotonic()):
+            self._zone_check = None
+        return ("monitoring" if activity_ok else "waiting_activity"), fix
 
     def _active(self):
         return next((p for p in self.c.data or [] if p.vehicle == self.profile["vehicle"]), None)
 
-    async def lookup(self, latitude, longitude, accuracy):
+    async def lookup(self, latitude, longitude, accuracy, *, passive=False):
         doc = await self.c.client.geo_locations(latitude, longitude)
         current = self._active()
         active = (current.city_id, current.zone_id) if current else None
         result = resolve_geo(doc, self.c.locations, active=active)
         result["accuracy_m"] = round(accuracy)
+        if choice := suggest(self.profile, latitude, longitude, accuracy, result):
+            result["suggestion"] = choice
+        if passive:
+            result["active_match"] = None
+            return result
         result["active_candidate"] = any((v["city_id"], v["zone_id"]) == active for v in result["candidates"])
         if match := result["match"]:
             city, zone = match["city_id"], match["zone_id"]
@@ -360,8 +376,25 @@ class ParkingSimulation:
             return None
         return {"city": city, "zone": zones[current.zone_id]}
 
+    async def _remember(self, data, fix):
+        check = self._zone_check
+        pair = (data["city_id"], data["zone_id"])
+        if (
+            not check
+            or data["location_token"] != check.token
+            or not check.valid(fix, monotonic())
+            or pair not in check.options
+            or self.profile["vehicle"] not in self.c.vehicles
+        ):
+            raise ServiceValidationError("יש לבדוק שוב את המיקום ולבחור אזור מהרשימה העדכנית.")
+        profile = check.remember(self.profile, pair)
+        if profile != self.profile:
+            await self.store.async_save(profile)
+            self.profile = profile
+        return {"saved": True}
+
     async def action(self, call):
-        """User-scoped reads and demo prompts. No vehicle, address or coordinates in service data."""
+        """Owner-scoped hints and local preferences. Never accept coordinates from a caller."""
         owner = call.context.user_id
         async with self._lock:
             if call.context.parent_id or not self.enabled or not await self._owner(owner):
@@ -373,9 +406,15 @@ class ParkingSimulation:
                 kind = call.data["kind"]
                 await self.prompt(kind, "דוגמה בלבד. לא זוהתה תנועה בפועל.", demo=True)
                 return {"sent": True}
+            passive = call.data.get("passive", False)
+            if call.data.get("vehicle", self.profile["vehicle"]) != self.profile["vehicle"]:
+                return {"status": "unavailable", "candidates": []}
             status, fix = self._sample(pair[0])
+            if call.service == "remember_zone":
+                return await self._remember(call.data, fix)
+            self._zone_check = None
             if not fix:
-                if status == "waiting_gps" and self.attributes.get("permission"):
+                if not passive and status == "waiting_gps" and self.attributes.get("permission"):
                     await self._ask_for_update()
                 reason = {
                     "permission": "יש לאפשר מיקום מדויק ל־Home Assistant באייפון.",
@@ -386,16 +425,27 @@ class ParkingSimulation:
                     "status": "unavailable",
                     "reason": reason[status],
                     "candidates": [],
-                    "registered": await self._registered(),
+                    "registered": None if passive else await self._registered(),
                     "accuracy_m": self.attributes.get("accuracy_m"),
                 }
             try:
                 before = self._session_key()
-                result, registered = await asyncio.gather(
-                    self.lookup(fix["latitude"], fix["longitude"], fix["accuracy"]), self._registered()
-                )
-                if not self._allowed():
-                    raise ServiceValidationError("הרשאת המיקום בוטלה.")
+                generation = self._generation
+                lookup = self.lookup(fix["latitude"], fix["longitude"], fix["accuracy"], passive=passive)
+                if passive:
+                    result, registered = await lookup, None
+                else:
+                    result, registered = await asyncio.gather(lookup, self._registered())
+                current = self._pair()
+                if not current or not self._allowed() or generation != self._generation:
+                    raise ServiceValidationError("המיקום אינו זמין.")
+                check = ZoneCheck.create(fix, result, monotonic() + GPS_AGE)
+                if check:
+                    _, latest = self._sample(current[0])
+                    if not check.valid(latest, monotonic()) or generation != self._generation:
+                        return {"status": "unavailable", "candidates": []}
+                    self._zone_check = check
+                    result["location_token"] = check.token
                 if registered is None or self._session_key() != before:
                     registered = None
                     result.update(active_match=None, active_candidate=False)

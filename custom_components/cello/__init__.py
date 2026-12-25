@@ -34,7 +34,13 @@ ACCOUNT = {vol.Optional("config_entry_id"): str}
 LOCATION = {vol.Optional("city_id"): cv.positive_int, vol.Optional("zone_id"): cv.positive_int}
 MUTATION = {**ACCOUNT, vol.Optional("vehicle"): str, vol.Required("confirm"): vol.All(bool, vol.IsTrue())}
 SIMULATION = {
-    "check_location": ACCOUNT,
+    "check_location": {**ACCOUNT, vol.Optional("vehicle"): str, vol.Optional("passive"): bool},
+    "remember_zone": {
+        **ACCOUNT,
+        vol.Required("location_token"): vol.All(str, vol.Length(min=32, max=32)),
+        vol.Required("city_id"): cv.positive_int,
+        vol.Required("zone_id"): cv.positive_int,
+    },
     "test_detection": {**ACCOUNT, vol.Required("kind"): vol.In(["arrival", "departure"])},
 }
 SESSION = {vol.Optional("session_id"): cv.positive_int}
@@ -52,7 +58,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         url = "/cello-static/cello-card.js"
         path = Path(__file__).with_name("cello-card.js")
         await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), False)])
-        add_extra_js_url(hass, f"{url}?v=0.7.0")
+        add_extra_js_url(hass, f"{url}?v=0.7.1")
 
     def coordinator(call: ServiceCall) -> CelloCoordinator:
         entries = [

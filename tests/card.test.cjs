@@ -150,6 +150,130 @@ test("simulation never selects a candidate or changes parking and labels both de
   }
 });
 
+function zoneDashboard() {
+  const card = dashboard();
+  const candidates = [
+    { city_id: 4, zone_id: 1, city: "עיר", zone: "01 · דרום" },
+    { city_id: 4, zone_id: 2, city: "עיר", zone: "02 · צפון <בדיקה>" },
+  ];
+  card.ha.states["switch.cello_parking_detection"] = { state: "on" };
+  card.ha.states["select.cello_vehicle"].attributes = { options: [place.vehicle, "other"] };
+  card.ha.states["sensor.cello_active_location"] = { attributes: { city_id: 4, zone_id: 1 } };
+  card.geo = { candidates, location_token: "private", status: "ambiguous" };
+  card.calls = [];
+  card.read = async (service, data) => {
+    card.calls.push([service, { ...data }]);
+    if (service === "check_location") return card.geo;
+    if (service === "remember_zone") {
+      if (card.expired) throw Error("expired");
+      card.geo.suggestion = candidates.find((z) => z.zone_id === data.zone_id);
+      return { saved: true };
+    }
+    if (service === "get_locations")
+      return {
+        cities: [{ city_id: 4, name: "עיר" }],
+        zones: candidates.map((z) => ({ zone_id: z.zone_id, name: z.zone })),
+      };
+    if (service === "get_tariffs") return { schedules: [] };
+    if (service === "preferences") return { favorites: [candidates[0]] };
+    if (service === "parking_availability") return { status: "open" };
+    assert.fail("Unexpected service " + service);
+  };
+  return card;
+}
+
+test("location check saves only the tapped zone and lists it first on return without changing the permit", async () => {
+  const card = zoneDashboard();
+  card.dialog.close = () => {};
+  card.notice = (text) => assert.match(text, /החניה לא השתנתה/);
+  const draft = { ...card.draft };
+  await card.action("detectLocation");
+  assert.equal(card.html.match(/data-do="rememberZone"/g).length, 2);
+  assert.doesNotMatch(card.html, /private|payStart|checkStart/);
+  await card.action("rememberZone", "1");
+  assert.deepEqual(card.calls, [
+    ["check_location", {}],
+    ["remember_zone", { location_token: "private", city_id: 4, zone_id: 2 }],
+  ]);
+  await card.action("detectLocation");
+  assert.match(card.html, /צפון &lt;בדיקה&gt;.*הבחירה הקודמת.*דרום.*rememberZone" data-id="0"/s);
+  assert.deepEqual(card.draft, draft);
+  card.ha.states["switch.cello_parking_detection"].state = "off";
+  await assert.rejects(card.action("rememberZone", "0"), /מחדש/);
+  assert.equal(card.calls.length, 3);
+});
+
+test("manual start choices and favorites are remembered, suggestions are never applied or paid automatically", async () => {
+  const card = zoneDashboard();
+  await card.action("start");
+  const calls = (name) => card.calls.filter(([key]) => key === name).map(([, data]) => data);
+  assert.deepEqual(calls("check_location"), [{ vehicle: place.vehicle, passive: true }]);
+  assert.deepEqual(calls("remember_zone"), []);
+  await card.change({ name: "zone_id", value: "2" });
+  assert.deepEqual(calls("remember_zone"), [{ location_token: "private", city_id: 4, zone_id: 2 }]);
+  await card.action("start");
+  assert.equal(card.draft.zone_id, 1);
+  assert.match(card.html, /הבחירה הקודמת.*צפון &lt;בדיקה&gt;.*השלט.*data-do="useZone"/s);
+  assert.doesNotMatch(card.html, /private|payStart/);
+  await card.action("useZone");
+  assert.equal(card.draft.zone_id, 2);
+  assert.match(card.html, /האזור ששמרת כאן/);
+  assert.equal(calls("remember_zone").length, 1);
+  await card.change({ name: "favorite", value: "0" });
+  assert.deepEqual(calls("remember_zone")[1], { location_token: "private", city_id: 4, zone_id: 1 });
+  assert.ok(card.calls.every(([key]) => !/parking$|save_plan|pay/.test(key)));
+});
+
+test("missing, moved or expired fixes cannot overwrite a draft or block manual parking", async () => {
+  const card = zoneDashboard();
+  card.geo.suggestion = card.geo.candidates[1];
+  await card.action("start");
+  card.geo = { candidates: [card.geo.candidates[0]], status: "matched", suggestion: card.geo.suggestion };
+  await assert.rejects(card.action("useZone"), /השתנתה/);
+  assert.equal(card.draft.zone_id, 1);
+  assert.doesNotMatch(card.html, /useZone|הבחירה הקודמת/);
+  await card.change({ name: "zone_id", value: "2" });
+  assert.equal(
+    card.calls.some(([k]) => k === "remember_zone"),
+    false,
+  );
+  card.geo = { ...card.geo, location_token: "old" };
+  card.expired = true;
+  await card.action("start");
+  await card.change({ name: "zone_id", value: "2" });
+  assert.equal(
+    card.calls.some(([k]) => k === "remember_zone"),
+    false,
+  );
+  await card.change({ name: "zone_id", value: "1" });
+  assert.match(card.html, /השמירה למיקום הזה לא הצליחה.*checkStart/s);
+  assert.equal(card.draft.zone_id, "1");
+  assert.equal(card.calls.filter(([k]) => k === "remember_zone").length, 1);
+});
+
+test("location hints cannot carry across vehicles, schedules or disabled detection", async () => {
+  const card = zoneDashboard();
+  card.geo.suggestion = card.geo.candidates[1];
+  await card.action("start");
+  assert.match(card.html, /useZone/);
+  card.geo = { status: "unavailable" };
+  await card.change({ name: "vehicle", value: "other" });
+  assert.doesNotMatch(card.html, /useZone|הבחירה הקודמת/);
+  await card.change({ name: "zone_id", value: "2" });
+  card.sheet = { querySelector: () => ({}) };
+  await card.action("schedule");
+  await card.change({ name: "zone_id", value: "1" });
+  card.ha.states["switch.cello_parking_detection"].state = "off";
+  await card.action("start");
+  assert.deepEqual(
+    card.calls.filter(([k]) => k === "check_location" || k === "remember_zone"),
+    [
+      ["check_location", { vehicle: place.vehicle, passive: true }],
+      ["check_location", { vehicle: "other", passive: true }],
+    ],
+  );
+});
+
 test("detector consent expires on selection change and disabled checks do not read location", async () => {
   const card = dashboard();
   card.ha.states["switch.cello_parking_detection"] = { state: "off" };

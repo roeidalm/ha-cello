@@ -614,3 +614,158 @@ async def test_stationary_after_automotive_requests_new_anchor_fix(enabled):
     await h.tick(1, "Automotive", 0, 8)
     await h.tick(30, "Stationary", 100)
     assert simulation.async_call_later.call_args.args[1:] == (36, h.sim._ping)
+
+
+async def check_options(h, at=1, **fix):
+    h.report(at, **fix)
+    h.client.geo_locations.return_value = catalog(5, 6)
+    return await h.service()
+
+
+async def remember(h, result, zone=6, **kwargs):
+    return await h.service(
+        "remember_zone", location_token=result["location_token"], city_id=7, zone_id=zone, **kwargs
+    )
+
+
+async def test_explicit_choice_survives_restart_but_never_resolves_or_mutates_a_permit(enabled):
+    h = enabled
+    h.c.data = [PARKED]
+    first = await check_options(h)
+    assert "suggestion" not in first and "zone_memory" not in h.saved
+    assert first["registered"]["zone"].startswith("05")
+    assert await remember(h, first) == {"saved": True}
+    assert first["location_token"] not in repr(h.saved)
+    assert "צפון" not in repr(h.saved)
+    h.seconds = 120
+    await h.boot()
+    second = await check_options(h, 121, metres=8)
+    assert second["suggestion"] == first["candidates"][1]
+    assert second["status"] == "ambiguous" and second["match"] is None
+    assert second["active_match"] is None and second["active_candidate"] is True
+    assert h.c.data == [PARKED]
+    h.c.data = []
+    h.client.active.reset_mock()
+    h.client.app_active.reset_mock()
+    third = await h.service(passive=True, vehicle=VEHICLE)
+    assert third["suggestion"] == second["suggestion"]
+    h.client.active.assert_not_awaited()
+    h.client.app_active.assert_not_awaited()
+    h.client.tariffs.assert_not_awaited()
+    h.send.assert_not_awaited()
+    await h.sim.configure(USER, False)
+    assert not h.saved
+
+
+async def test_zone_choice_replacement_and_conflicting_nearby_choices(enabled):
+    h = enabled
+    first = await check_options(h)
+    await remember(h, first)
+    await remember(h, first, 5)
+    assert len(h.saved["zone_memory"]["places"]) == 1
+    assert (await check_options(h, 4, metres=4))["suggestion"]["zone_id"] == 5
+    other = await check_options(h, 6, metres=30)
+    assert "suggestion" not in other
+    await remember(h, other, 6)
+    assert len(h.saved["zone_memory"]["places"]) == 2
+    assert "suggestion" not in await check_options(h, 9, metres=15)
+    assert (await check_options(h, 12, metres=30))["suggestion"]["zone_id"] == 6
+
+
+@pytest.mark.parametrize("problem", ["distance", "weak", "denied", "partial", "disappeared", "renamed"])
+async def test_zone_suggestions_require_nearby_fresh_fix_and_current_candidates(enabled, problem):
+    h = enabled
+    await remember(h, await check_options(h))
+    h.report(8, metres=75 if problem == "distance" else 0, gps_accuracy=25 if problem == "weak" else 8)
+    if problem == "partial":
+        h.client.geo_locations.return_value = catalog(5, 6, 99)
+    elif problem == "disappeared":
+        h.client.geo_locations.return_value = catalog(5)
+    elif problem == "renamed":
+        h.c.locations[7][1][6] = "אזור חלופי"
+    elif problem == "denied":
+        h.states[PERMISSION].state = "Denied"
+    result = await h.service()
+    assert "suggestion" not in result
+    if problem in ("weak", "partial", "denied"):
+        assert "location_token" not in result
+
+
+@pytest.mark.parametrize(
+    "problem", ["owner", "automation", "token", "zone", "moved", "old", "expired", "permission", "new", "car"]
+)
+async def test_stale_or_unrelated_choices_cannot_write_preferences(enabled, problem):
+    h = enabled
+    first = await check_options(h)
+    if problem == "token":
+        first["location_token"] = "0" * 32
+    elif problem == "moved":
+        h.report(30, metres=40)
+    elif problem == "old":
+        h.seconds = 95
+    elif problem == "expired":
+        h.report(95)
+    elif problem == "permission":
+        h.states[PERMISSION].state = "Denied"
+    elif problem == "new":
+        await h.service()
+    elif problem == "car":
+        h.c.vehicles = []
+    with pytest.raises(ServiceValidationError):
+        await remember(
+            h,
+            first,
+            999 if problem == "zone" else 6,
+            owner="other" if problem == "owner" else USER,
+            parent="automation" if problem == "automation" else None,
+        )
+    assert "zone_memory" not in h.saved
+
+
+async def test_passive_check_does_not_wake_phone_or_use_other_vehicle(enabled):
+    h = enabled
+    h.report(1)
+    assert (await h.service(passive=True, vehicle="another"))["status"] == "unavailable"
+    h.seconds = 500
+    assert (await h.service(passive=True, vehicle=VEHICLE))["status"] == "unavailable"
+    h.client.geo_locations.assert_not_awaited()
+    h.send.assert_not_awaited()
+
+
+async def test_arrival_notification_suggests_saved_zone_without_learning_or_charging(enabled):
+    h = enabled
+    await remember(h, await check_options(h, 0))
+    stored = deepcopy(h.saved)
+    await h.arrive()
+    text = h.payload()["message"]
+    assert "בפעם הקודמת" in text and "06 · צפון" in text and "השלט" in text
+    await h.press(h.buttons()["yes"])
+    assert h.saved == stored
+
+
+async def test_storage_failure_does_not_publish_a_choice(enabled):
+    h = enabled
+    first = await check_options(h)
+    h.store.async_save.side_effect = HomeAssistantError("store failed")
+    with pytest.raises(HomeAssistantError):
+        await remember(h, first)
+    assert "suggestion" not in await h.service()
+
+
+async def test_moving_away_cancels_live_check_even_if_user_returns_soon(enabled):
+    h = enabled
+    first = await check_options(h)
+    await h.tick(10, metres=80)
+    h.report(20)
+    with pytest.raises(ServiceValidationError):
+        await remember(h, first)
+    assert "zone_memory" not in h.saved
+
+
+async def test_location_memory_is_bounded_and_evicts_oldest_choice(enabled):
+    h = enabled
+    for step in range(51):
+        await remember(h, await check_options(h, step, metres=step * 50))
+    assert len(h.saved["zone_memory"]["places"]) == 50
+    assert "suggestion" not in await check_options(h, 60)
+    assert (await check_options(h, 61, metres=50))["suggestion"]["zone_id"] == 6

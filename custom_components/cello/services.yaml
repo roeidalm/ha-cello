@@ -238,6 +238,34 @@ check_location:
       selector:
         config_entry:
           integration: cello
+    vehicle:
+      selector:
+        text: {}
+    passive:
+      selector:
+        boolean: {}
+remember_zone:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    location_token:
+      required: true
+      selector:
+        text: {}
+    city_id:
+      required: true
+      selector:
+        number:
+          min: 0
+          mode: box
+    zone_id:
+      required: true
+      selector:
+        number:
+          min: 0
+          mode: box
 test_detection:
   fields:
     config_entry_id:
