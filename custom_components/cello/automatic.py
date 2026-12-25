@@ -1,4 +1,4 @@
-"""Opt-in renewal of one vehicle, with separate one-use consent for the next morning."""
+"""Per-session renewal consent, with separate one-use consent for the next morning."""
 
 from __future__ import annotations
 
@@ -109,7 +109,7 @@ def vehicle_label(c: CelloCoordinator, car: str) -> str:
 
 
 class AutoParking:
-    """Keep one vehicle's renewal decisions across restarts. Never request a stop."""
+    """Keep one vehicle's decisions. Never convert silence or legacy replies into stop consent."""
 
     def __init__(
         self, coordinator: CelloCoordinator, *, vehicle: str | None = None, fleet: FleetAuto | None = None
@@ -146,6 +146,7 @@ class AutoParking:
         return {
             "vehicle_suffix": self.state.get("vehicle", "")[-3:],
             "plan_auto_extend": self.state.get("plan_auto_extend"),
+            "reminder_sent": self.state.get("expiry_alerted") is True if self.status == "reminded" else None,
             **{
                 k: self.state.get(k)
                 for k in ("closes_at", "extends_at", "tomorrow_at", "prompt_at", "tomorrow_price", "location")
@@ -160,7 +161,7 @@ class AutoParking:
         """Suppress only a duplicate of an urgent warning for this exact permit."""
         if self.state.get("vehicle") != vehicle or self.status == "skipped":
             return False
-        if self.status == "blocked":
+        if self.status in ("blocked", "reminded"):
             return (
                 parking is not None
                 and self.state.get("key") == _key(parking)
@@ -308,7 +309,7 @@ class AutoParking:
         if self._fleet:
             user = await self.hass.auth.async_get_user(user_id)
             if not user or not user.is_active or not user.is_admin:
-                raise ServiceValidationError("הארכה אוטומטית דורשת הרשאת מנהל פעילה.")
+                raise ServiceValidationError("הפעלת תזכורות הארכה דורשת הרשאת מנהל פעילה.")
             return user
         return None
 
@@ -322,9 +323,9 @@ class AutoParking:
             return
         if vehicle != self.state["vehicle"]:
             if auto_extend:
-                raise ServiceValidationError("ההארכה האוטומטית משויכת לרכב אחר.")
+                raise ServiceValidationError("תזכורת ההארכה משויכת לרכב אחר.")
         elif (owner, phone) != (self.state["owner"], self.state["phone"]):
-            raise ServiceValidationError("ההארכה האוטומטית של רכב זה משויכת לחשבון או לטלפון אחר.")
+            raise ServiceValidationError("תזכורת ההארכה של רכב זה משויכת לחשבון או לטלפון אחר.")
 
     async def start_planned(
         self,
@@ -445,7 +446,7 @@ class AutoParking:
             if now < self._time("closes_at"):
                 return True
             if now - self._time("closes_at") <= timedelta(minutes=15):
-                await self._notify("Cello · שעות התשלום הסתיימו", "ההארכה האוטומטית לחניה זו הסתיימה.")
+                await self._notify("Cello · שעות התשלום הסתיימו", "המעקב אחר חניה זו הסתיים.")
         elif matched and p.end > now:
             return False
         await self._save({})
@@ -481,7 +482,7 @@ class AutoParking:
 
     def _check_owner(self, user_id: str | None) -> None:
         if not user_id or user_id != self.state.get("owner"):
-            raise ServiceValidationError("Use the Home Assistant account that enabled automatic renewal")
+            raise ServiceValidationError("Use the Home Assistant account that enabled renewal reminders")
 
     @property
     def _tag(self) -> str:
@@ -494,11 +495,12 @@ class AutoParking:
     def _dismiss(self) -> None:
         persistent_notification.async_dismiss(self.hass, self._tag)
 
-    async def _notify(self, title: str, text: str, actions: dict | None = None) -> bool:
+    async def _notify(self, title: str, text: str, actions: dict | None = None, *, brief=False) -> bool:
         """Only the enabling user's paired phone receives one-use action references."""
         suffix = vehicle_label(self.c, self.state["vehicle"])
         location = self.state.get("location")
-        text = f"{suffix}{' · ' + location if location else ''}\n{text}"
+        if not brief:
+            text = f"{suffix}{' · ' + location if location else ''}\n{text}"
         persistent_notification.async_create(self.hass, text, title, self._tag)
         try:
             await self.phone_for(self.state["owner"], self.state["phone"])
@@ -590,7 +592,7 @@ class AutoParking:
         nonce = self.state.get("nonce")
         action = event.data.get("action")
         choices = {
-            "asking": ("yes", "skip"),
+            "asking": ("restart", "skip"),
             "approved": ("skip",),
             "offer": ("tomorrow", "cancel"),
             "scheduled": ("cancel",),
@@ -623,7 +625,7 @@ class AutoParking:
             self._check_owner(user_id)
             if not expected or self.state.get("nonce") != expected:
                 raise ServiceValidationError("Parking has changed")
-            if choice in ("yes", "tomorrow"):
+            if choice in ("restart", "tomorrow"):
                 await self._require_admin(user_id)
                 await self.phone_for(user_id, self.state["phone"])
             if choice == "skip" and self.can_skip and _now() < self._time("ends"):
@@ -633,14 +635,18 @@ class AutoParking:
                     "Cello · ההארכה בוטלה",
                     "החניה הקיימת תישאר בתוקף עד שעת הסיום.",
                 )
-            elif choice == "yes" and self.status == "asking" and _now() < self._time("extends_at"):
-                await self._save({**self.state, "status": "approved"})
+            elif (
+                choice == "restart"
+                and self.status == "asking"
+                and nonce == expected
+                and self.state.get("restart_max")
+                and _now() < self._time("extends_at")
+                and self.c.last_update_success
+                and [_key(p) for p in self.c.data if p.vehicle == self.state["vehicle"]]
+                == [self.state["key"]]
+            ):
+                await self._save({**self.state, "status": "approved", "restart_approved": nonce})
                 self.c.journal.record("auto_approved")
-                await self._notify(
-                    "Cello · ההארכה אושרה",
-                    f"בקשת הארכה תישלח בשעה {self._time('extends_at'):%H:%M} אם החניה עדיין פעילה.",
-                    {"skip": "לא להאריך"},
-                )
             elif choice == "tomorrow" and self.status == "offer" and _now() < self._time("tomorrow_at"):
                 if await self._tomorrow_covered():
                     raise ServiceValidationError("כבר קיים תזמון למחר לרכב זה. ניתן לערוך אותו בלוח החניה.")
@@ -710,7 +716,7 @@ class AutoParking:
             return
         if not p:
             if self.state.get("ends") and (
-                (self.status in ("skipped", "blocked") and now < self._time("ends"))
+                (self.status in ("skipped", "blocked", "reminded") and now < self._time("ends"))
                 or (self.status == "final" and self._time("ends") <= now < self._time("closes_at"))
             ):
                 return
@@ -728,10 +734,20 @@ class AutoParking:
             rates = self.c.stats.rates(p)
             win = window(p, rates, excluded_dates=await self._calendar(now.date()))
             await self._begin(p, win, rates)
-        if self.status in ("blocked", "skipped", "final"):
+        if self.status in ("blocked", "skipped", "final", "reminded"):
             return
         if p.end <= now or p.minutes <= 0:
             return
+        # Older "yes" prompts never mentioned a stop. Discard them and issue a new nonce.
+        if self.status in PENDING and (
+            not self.state.get("restart_max")
+            or (self.status == "approved" and self.state.get("restart_approved") != self.state.get("nonce"))
+        ):
+            if now + LEAD > self._time("extends_at"):
+                if now >= self._time("extends_at"):
+                    await self._remind(p)
+                return
+            await self._save({**self.state, "status": "monitoring", "nonce": uuid4().hex})
         if self.status == "monitoring" and now >= self._time("prompt_at"):
             if self.state.get("closes_at") and self._time("closes_at") <= p.end + timedelta(seconds=59):
                 await self._save({**self.state, "status": "final"})
@@ -745,20 +761,57 @@ class AutoParking:
             if not self.state.get("extends_at") or now + LEAD > self._time("extends_at"):
                 await self._block("לא ניתן לאמת את התעריף או שלא נותר זמן לתשובה. בדקו את החניה לפני הסיום.")
                 return
+            info = await self.c.client.extension_info(p)
+            minutes = info["max_minutes"]
+            price = self.state["price"]
+            due = self._time("extends_at")
+            closes = self._time("closes_at")
+            if (
+                info["type"] not in (0, 1)
+                or info["end_of_day"] != closes.strftime("%H:%M:%S")
+                or not 0 < minutes <= 1440
+                or due + timedelta(minutes=minutes) <= p.end + timedelta(seconds=59)
+                or not price
+                or _now() >= due
+            ):
+                await self._block("אין אישור מ־Cello להארכה חד־פעמית. יש לבדוק את החניה לפני הסיום.")
+                return
             asked = await self._notify(
-                "Cello · להאריך את החניה?",
-                f"החניה מסתיימת ב־{p.end:%H:%M}. ללא תשובה נבקש הארכה בתשלום "
-                f"ב־{self._time('extends_at'):%H:%M}. בחירה שלא להאריך תשאיר את החניה עד סיומה.",
-                {"yes": "כן, להאריך בזמן", "skip": "לא להאריך הפעם"},
+                "Cello · לאשר סיום והפעלה מחדש?",
+                f"החניה בתוקף עד {p.end:%H:%M}. באישור שלך בלבד, ב־{due:%H:%M} נסיים אותה לחיוב "
+                f"ונפעיל שוב באותו אזור ב־{price:.2f} ₪ לשעה, עד {minutes} דקות ולא מעבר ל־{closes:%H:%M}. "
+                "ייתכן פער ללא כיסוי. ללא תשובה תישלח תזכורת בלבד.",
+                {"restart": "אישור סיום והפעלה מחדש", "skip": "לא להאריך הפעם"},
             )
             if not asked:
-                await self._block("שליחת השאלה לטלפון נכשלה. לא תתבצע הארכה אוטומטית.")
+                await self._block("שליחת השאלה לטלפון נכשלה. החניה לא תוארך ללא אישור.")
                 return
-            await self._save({**self.state, "status": "asking"})
+            await self._save({**self.state, "status": "asking", "restart_max": minutes})
             self.c.journal.record("auto_asking")
         if self.status in PENDING and now >= self._time("extends_at"):
+            if self.status == "asking":
+                await self._remind(p)
+                return
             async with self._dispatch:
                 await self._execute(p)
+
+    async def _remind(self, p: Parking) -> None:
+        """Retire the action before notifying. No consent can be supplied by a late tap."""
+        self._alerting = True
+        try:
+            await self._save({**self.state, "status": "reminded", "nonce": None, "extends_at": None})
+            sent = await self._notify(
+                "Cello · תזכורת לסיום החניה",
+                f"החניה מסתיימת ב־{p.end:%H:%M}. לא התקבל אישור והחניה לא הוארכה. "
+                "אם הרכב עדיין חונה, אפשר לבחור בהארכה בלוח החניה.",
+            )
+            if sent:
+                await self._save({**self.state, "expiry_alerted": True})
+                self.c.journal.record("auto_reminder")
+        finally:
+            self._alerting = False
+        if not sent and self.c.last_update_success:
+            self.c.update_warnings(self.c.data)
 
     async def _begin(self, p: Parking, win: Window, rates: list[dict]) -> None:
         final = win.final or (win.closes and win.closes <= p.end + timedelta(seconds=59))
@@ -835,8 +888,15 @@ class AutoParking:
                 await self._execute(None)
 
     async def _execute(self, p: Parking | None) -> None:
-        """Validate fresh location and hours. Consume the attempt before issuing a single POST."""
+        """Consume one explicit approval before a morning start or verified two-step renewal."""
         s = self.state
+        if p is not None and (
+            self.status != "approved"
+            or not s.get("nonce")
+            or s.get("restart_approved") != s["nonce"]
+            or not s.get("restart_max")
+        ):
+            return
         car, city, zone = s["vehicle"], s["city"], s["zone"]
         user = await self._require_admin(s["owner"])
         await self.phone_for(s["owner"], s["phone"])
@@ -876,22 +936,14 @@ class AutoParking:
                 and win.extendable
                 and win.closes == self._time("closes_at")
                 and _price(p, rates) == s["price"]
-                and self._time("extends_at") <= now < min(p.end, win.closes)
+                and self._time("extends_at") <= now < min(p.end, win.closes, self._time("extends_at") + GRACE)
                 and abs((before.server_time - now).total_seconds()) < 90
             )
 
         if not permitted(p):
             await self._block("פרטי החניה, זמני התשלום או האישור אינם תואמים. יש לבדוק את החניה ב־Cello.")
             return
-        if p and self.status == "asking":
-            self.c.journal.record("auto_default")
         await self._save({**s, "status": "checking"})
-        action = "extend_parking" if p else "start_parking"
-        params = {"vehicle": car, "confirm": True}
-        if p:
-            params["session_id"] = p.id
-        else:
-            params.update(city_id=city, zone_id=zone)
         attempted = None
 
         def before_send(before: Parking | None) -> bool:
@@ -902,9 +954,18 @@ class AutoParking:
             return True
 
         try:
-            result = await self.c.change(
-                action, params, guard=before_send, user_id=s["owner"], notification_source="renewal"
-            )
+            if p:
+                result = await self.c.renewal.from_phone(
+                    p, s["owner"], s["price"], self._time("closes_at"), s["restart_max"], guard=before_send
+                )
+            else:
+                result = await self.c.change(
+                    "start_parking",
+                    {"vehicle": car, "confirm": True, "city_id": city, "zone_id": zone},
+                    guard=before_send,
+                    user_id=s["owner"],
+                    notification_source="renewal",
+                )
             if (
                 not result.get("verified")
                 or not result.get("app_verified")
@@ -926,7 +987,10 @@ class AutoParking:
             await self._block(f"{reason} בדקו כעת את מצב החניה ב־Cello. לא נשלחה בקשה חוזרת.")
             return
         await self._save({**self._base(keep_plan=True), "status": "monitoring"})
-        title = "החניה הוארכה" if p else "החניה הופעלה"
+        if p:
+            await self._notify("Cello", "החניה הוארכה", brief=True)
+            return
+        title = "החניה הופעלה"
         end = (result.get("parking") or {}).get("ends")
         message = "הפעולה אומתה מול Cello."
         if end:

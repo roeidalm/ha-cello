@@ -25,7 +25,7 @@ class AutomaticRenewal(CelloEntity, SwitchEntity):
     def _user(self) -> str:
         context = self._context
         if not context or not context.user_id or context.parent_id:
-            raise ServiceValidationError("Choose automatic renewal directly in your signed-in dashboard")
+            raise ServiceValidationError("Manage renewal reminders directly in your signed-in dashboard")
         return context.user_id
 
     async def async_turn_on(self, **kwargs) -> None:

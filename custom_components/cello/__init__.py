@@ -58,7 +58,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         url = "/cello-static/cello-card.js"
         path = Path(__file__).with_name("cello-card.js")
         await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), False)])
-        add_extra_js_url(hass, f"{url}?v=0.7.2")
+        add_extra_js_url(hass, f"{url}?v=0.7.3")
 
     def coordinator(call: ServiceCall) -> CelloCoordinator:
         entries = [
@@ -120,6 +120,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             if not runtime.last_update_success:
                 raise HomeAssistantError("Could not refresh Cello")
             return {"sessions": [p.summary() for p in runtime.data], "vehicles": runtime.vehicles}
+        if call.service in ("request_renewal", "confirm_renewal"):
+            if call.context.parent_id or not call.context.user_id:
+                raise ServiceValidationError("Open the Cello dashboard to approve a single renewal")
+            operation = (
+                runtime.renewal.request if call.service == "request_renewal" else runtime.renewal.confirm
+            )
+            return await operation(dict(data), call.context.user_id)
         if call.service == "request_stop":
             if call.context.parent_id:
                 raise ServiceValidationError("Open the Cello dashboard to request a stop")
@@ -127,7 +134,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         user_id = None if call.context.parent_id else call.context.user_id
         return await runtime.change(call.service, dict(data), user_id=user_id)
 
+    renewal = {
+        **ACCOUNT,
+        vol.Required("vehicle"): str,
+        vol.Required("session_id"): cv.positive_int,
+        vol.Required("confirm"): vol.All(bool, vol.IsTrue()),
+    }
     for name, schema in {
+        "request_renewal": renewal,
+        "confirm_renewal": {**renewal, vol.Required("renewal_id"): vol.All(str, vol.Length(min=32, max=32))},
         **SIMULATION,
         **{name: {**ACCOUNT, **schema} for name, schema in (SCHEMAS | DASHBOARD_SERVICES).items()},
         "start_parking": {
@@ -154,6 +169,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             if name in DASHBOARD_SERVICES
             or name in SCHEMAS
             or name in SIMULATION
+            or name == "request_renewal"
             or name.startswith(("get_", "public_"))
             else SupportsResponse.OPTIONAL,
         )

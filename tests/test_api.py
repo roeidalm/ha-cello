@@ -1,5 +1,8 @@
 """Offline Cello request and response contracts. All values here are synthetic."""
 
+from dataclasses import replace
+from datetime import UTC, datetime
+
 import aiohttp
 import pytest
 from aioresponses import aioresponses
@@ -25,6 +28,7 @@ ACCOUNT = {
 }
 SECRETS = (PHONE, OTP, REGISTRATION, ACCOUNT["token"], ACCOUNT["app_key"], ACCOUNT["session_id"])
 PARKING = BASE_URL + "ParkingSession/"
+PARKING_INFO = PARKING + "GetParkingInfo"
 ACTIVE = PARKING + "GetActiveParkingSessions"
 APP_STATUS = BASE_URL + "App/GetStatus"
 PARKING_READS = [("active", ACTIVE, "ActiveParks"), ("app_active", APP_STATUS, "ActiveParkingSessions")]
@@ -303,6 +307,75 @@ async def test_geo_read_errors_hide_query_and_credentials(http, client, caplog):
         await client.geo_locations(0, -0.875)
     assert not any(s in repr(exc.value) + caplog.text for s in ("0.000000", "-0.875", GEO, *SECRETS))
     assert len(requests(http)) == 1
+
+
+@pytest.mark.parametrize("kind", [-3, -2, -1, 0, 1])
+async def test_extension_info_uses_session_end_and_only_returns_eligibility(http, client, kind):
+    parking = replace(Parking.parse(ROW), end=datetime(2026, 7, 1, 10, 0, 7, tzinfo=UTC))
+    http.post(
+        PARKING_INFO,
+        payload={
+            "Status": 200,
+            "ExtentionType": kind,
+            "MaxTime": 180,
+            "EndOfDay": "18:30:00",
+            "Message": str(SECRETS),
+            "ConfirmCode": OTP,
+        },
+    )
+    assert await client.extension_info(parking) == {
+        "type": kind,
+        "max_minutes": 180,
+        "end_of_day": "18:30:00",
+    }
+    ((method, url, kwargs),) = requests(http)
+    assert (method, url) == ("POST", PARKING_INFO)
+    assert kwargs["json"] == {
+        "CarNumber": ROW["CarNumber"],
+        "CityID": 4,
+        "ZoneID": 9,
+        "CheckTime": "01-07-2026 13:00:07",
+    }
+    assert kwargs["headers"]["Cache-Control"] == "no-cache"
+    assert kwargs["headers"]["Authorization"] == "Basic " + ACCOUNT["token"]
+    assert kwargs["allow_redirects"] is False
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"Status": 500},
+        {"ExtentionType": None, "ExtensionType": 0},
+        {"ExtentionType": True},
+        {"ExtentionType": "0"},
+        {"ExtentionType": -4},
+        {"ExtentionType": 2},
+        {"MaxTime": False},
+        {"MaxTime": 0},
+        {"MaxTime": -1},
+        {"MaxTime": 180.0},
+        {"EndOfDay": None},
+        {"EndOfDay": "8:00:00"},
+        {"EndOfDay": "24:00:00"},
+        {"EndOfDay": "17:60:00"},
+        {"EndOfDay": "17:00:60"},
+        {"EndOfDay": str(SECRETS)},
+    ],
+)
+async def test_bad_extension_info_never_leaks_or_triggers_a_write(http, client, caplog, override):
+    info = {"Status": 200, "ExtentionType": 0, "MaxTime": 180, "EndOfDay": "18:30:00"}
+    http.post(PARKING_INFO, payload={**info, "Message": str(SECRETS), **override})
+    with pytest.raises(CelloError) as exc:
+        await client.extension_info(Parking.parse(ROW))
+    assert not any(secret in repr(exc.value) + caplog.text for secret in SECRETS)
+    assert len(requests(http)) == 1
+
+
+async def test_extension_info_requires_an_unambiguous_end(http, client):
+    parking = Parking.parse(ROW)
+    with pytest.raises(CelloError):
+        await client.extension_info(replace(parking, end=parking.end.replace(tzinfo=None)))
+    assert not http.requests
 
 
 @pytest.mark.parametrize(

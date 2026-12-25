@@ -35,6 +35,7 @@ async def test_setup_and_services(tmp_path):
     client.active.return_value = [PARKED]
     client.vehicles.return_value = [VEHICLE, "12340000"]
     client.locations.return_value = {4: ("עיר", {2: "חוף", 6: "מרכז"}), 5: ("כפר", {0: "רחבי העיר"})}
+    client.extension_info.return_value = {"type": 0, "max_minutes": 180, "end_of_day": "18:00:00"}
     client.tariffs.return_value = [
         {
             "ID": 5,
@@ -44,6 +45,7 @@ async def test_setup_and_services(tmp_path):
             "CategoryTypeID": 3,
             "DaysOfWeek": 31,
             "HourPrice": 7.0,
+            "ParkingMaxTime": 180,
             "CategoryTypeName": "אורח",
             "BeginAt": "08:00",
             "EndAt": "18:00",
@@ -292,12 +294,70 @@ async def test_setup_and_services(tmp_path):
         assert state(field) == "unavailable"
         client.change.assert_awaited_with("start_parking", VEHICLE, 4, 2, None, "private-code")
         assert client.app_active.await_count == 3
+        await _check_manual_renewal(hass, entry, client, owner, action)
         assert await hass.config_entries.async_unload(entry.entry_id)
         assert entry.state is ConfigEntryState.NOT_LOADED
         with pytest.raises(ServiceValidationError):
             await action("get_parking")
     finally:
         await hass.async_stop(force=True)
+
+
+async def _check_manual_renewal(hass, entry, client, owner, action):
+    """Exercise both registered services, including direct-user approval and the final event."""
+    runtime = entry.runtime_data
+    request = dict(config_entry_id=entry.entry_id, vehicle=VEHICLE, session_id=PARKED.id, confirm=True)
+    indirect = Context(user_id=owner.user_id, parent_id=owner.id)
+    other = await hass.auth.async_create_user("Second operator", group_ids=[GROUP_ID_ADMIN])
+    replacement = replace(PARKED, id=1001, start=NOW, end=NOW + timedelta(hours=3))
+    views = ([PARKED], [], [replacement])
+
+    async def check_guards(service, fields):
+        for field in fields.keys() - {"config_entry_id"}:
+            with pytest.raises(vol.Invalid):
+                await action(service, context=owner, **{k: v for k, v in fields.items() if k != field})
+        with pytest.raises(vol.Invalid):
+            await action(service, context=owner, **{**fields, "confirm": False})
+        for denied in (None, indirect):
+            with pytest.raises(ServiceValidationError):
+                await action(service, context=denied, **fields)
+
+    results = []
+    remove_listener = hass.bus.async_listen("cello_parking_result", results.append)
+    try:
+        with (
+            patch.dict(runtime._completed, clear=True),  # Previous synthetic start is outside cooldown.
+            patch("custom_components.cello.manual_renewal._now", return_value=NOW),
+            patch.object(runtime.auto, "_calendar", new=AsyncMock(return_value=())),
+            patch.object(client, "active", new=AsyncMock(side_effect=views)),
+            patch.object(client, "app_active", new=AsyncMock(side_effect=views)),
+            patch.object(client, "change", new=AsyncMock(return_value=None)) as write,
+        ):
+            await check_guards("request_renewal", request)
+            preview = await action("request_renewal", context=owner, **request)
+            assert preview["pending"] and preview["session_id"] == PARKED.id
+            approval = {**request, "renewal_id": preview["renewal_id"]}
+            await check_guards("confirm_renewal", approval)
+            with pytest.raises(vol.Invalid):
+                await action("confirm_renewal", context=owner, renewal_id="short", **request)
+            with pytest.raises(ServiceValidationError):
+                await action("confirm_renewal", context=Context(user_id=other.id), **approval)
+            write.assert_not_awaited()
+            assert not results and hass.states.is_state("binary_sensor.cello_stop_pending", "off")
+            response = await action("confirm_renewal", context=owner, **approval)
+            assert response["verified"] and response["app_verified"]
+            assert response["parking"] == replacement.summary()
+            with pytest.raises(ServiceValidationError):
+                await action("confirm_renewal", context=owner, **approval)
+            assert [call.args[0] for call in write.await_args_list] == ["stop_parking", "start_parking"]
+            await hass.async_block_till_done()
+            [result] = results
+            assert result.data["action"] == "extend_parking" and result.data["status"] == "verified"
+            assert "notification_source" not in result.data and approval["renewal_id"] not in str(result.data)
+            sensor = hass.states.get("sensor.cello_last_verification")
+            assert sensor.state == "verified" and sensor.attributes["action"] == "extend_parking"
+    finally:
+        remove_listener()
 
 
 async def _check_fleet(hass, client, owner, action):

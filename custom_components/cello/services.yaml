@@ -38,6 +38,50 @@ start_parking:
         number:
           min: 0
           mode: box
+request_renewal:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    session_id:
+      required: true
+      selector:
+        number:
+          min: 0
+          mode: box
+    confirm:
+      required: true
+      selector:
+        boolean: {}
+confirm_renewal:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    session_id:
+      required: true
+      selector:
+        number:
+          min: 0
+          mode: box
+    confirm:
+      required: true
+      selector:
+        boolean: {}
+    renewal_id:
+      required: true
+      selector:
+        text: {}
 extend_parking:
   fields:
     config_entry_id:
@@ -190,6 +234,7 @@ preview_plan:
           min: 0
           max: 60
           mode: box
+    # Requests approval on the paired iPhone for each scheduled session.
     auto_extend:
       required: true
       selector:
@@ -492,6 +537,7 @@ vehicle_settings:
       required: true
       selector:
         boolean: {}
+# This preference enables prompts only. Each paid restart needs separate approval.
 set_renewal:
   fields:
     config_entry_id:
@@ -510,6 +556,7 @@ set_renewal:
       required: true
       selector:
         boolean: {}
+# The per-session approval for a timed restart is exclusive to the paired iPhone.
 renewal_action:
   fields:
     config_entry_id:

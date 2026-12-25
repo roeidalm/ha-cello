@@ -74,7 +74,13 @@ class Simulation:
         self.c.stats.rates.return_value = [WEEK, FRIDAY]
         self.c.client.tariffs.return_value = [WEEK, FRIDAY]
         self.c.client.vehicles.return_value = [CAR]
+        self.c.client.extension_info.side_effect = lambda p: {
+            "type": 0,
+            "max_minutes": 180,
+            "end_of_day": "15:30:00" if p.tariff_id == FRIDAY["ID"] else "18:00:00",
+        }
         self.c.change = AsyncMock(side_effect=self.change)
+        self.c.renewal.from_phone = AsyncMock(side_effect=self.renew)
         self.c.async_refresh = AsyncMock()
         self.phone = SimpleNamespace(
             entry_id="test-phone", disabled_by=None, data={"user_id": OWNER, "device_name": "Test phone"}
@@ -86,10 +92,29 @@ class Simulation:
     def save(self, state):
         self.saved = state.copy()
 
+    def assert_no_attempts(self):
+        self.c.change.assert_not_awaited()
+        self.c.renewal.from_phone.assert_not_awaited()
+        assert not self.writes
+
+    async def approve(self):
+        await self.press(self.actions()["restart"])
+        assert self.auto.status == "approved"
+
+    async def renew(self, p, owner, price, closes, minutes, *, guard):
+        assert p == self.c.data[0] and owner == OWNER
+        rate = FRIDAY if p.tariff_id == FRIDAY["ID"] else WEEK
+        assert price == rate["HourPrice"] and minutes == rate["ParkingMaxTime"]
+        assert closes == (MORNING.replace(hour=15, minute=30) if rate is FRIDAY else CLOSE)
+        return self.record("renewal", {"session_id": p.id, "vehicle": p.vehicle}, guard)
+
     async def change(self, action, params, *, guard, user_id, notification_source):
         assert user_id == OWNER
         assert notification_source == "renewal"
-        assert action in ("start_parking", "extend_parking")
+        assert action == "start_parking"
+        return self.record(action, params, guard)
+
+    def record(self, action, params, guard):
         assert self.saved["status"] == "checking"
         row = next((p for p in self.c.data if p.vehicle == CAR), None)
         if not guard(self.before_send(row)):
@@ -148,8 +173,7 @@ async def sim(monkeypatch):
     s.auto.close()
 
 
-@pytest.mark.parametrize("approved", [False, True])
-async def test_prompt_then_exactly_one_checked_renewal(sim, approved):
+async def test_prompt_then_exactly_one_checked_renewal(sim):
     await sim.at(NOON)
     await sim.at(PROMPT - MINUTE, SESSION)
     assert sim.auto.status == "monitoring"
@@ -159,32 +183,104 @@ async def test_prompt_then_exactly_one_checked_renewal(sim, approved):
     await sim.at(PROMPT, SESSION)
     assert sim.auto.status == "asking"
     actions = sim.actions()
-    assert set(actions) == {"yes", "skip"}
+    assert set(actions) == {"restart", "skip"}
+    sim.c.client.extension_info.assert_awaited_once_with(sim.c.data[0])
+    prompt = sim.send.await_args.args[2]
+    assert "סיום והפעלה מחדש" in prompt["title"]
+    assert all(term in prompt["message"] for term in ("14:55", "6.00", "180", "18:00", "תזכורת בלבד"))
     assert sim.auto.state["nonce"] not in repr(sim.auto.attributes)
     assert sim.auto.state["nonce"] not in repr(sim.notifications.async_create.call_args)
     await sim.at(PROMPT + MINUTE, SESSION)
     sim.send.assert_awaited_once()
-    if approved:
-        await sim.press(actions["yes"])
-        assert sim.auto.status == "approved"
-        await sim.press(actions["yes"])
-        assert sim.send.await_count == 2
+    await sim.approve()
+    await sim.press(actions["restart"])
+    sim.send.assert_awaited_once()
     await sim.at(EXTEND - MINUTE, SESSION)
     assert not sim.writes
     await sim.at(EXTEND, SESSION)
     assert sim.auto.status == "monitoring"
-    assert sim.writes == [("extend_parking", {"confirm": True, "session_id": SESSION.id, "vehicle": CAR})]
+    assert sim.writes == [("renewal", {"session_id": SESSION.id, "vehicle": CAR})]
     await sim.at(EXTEND + MINUTE, FINAL)
     await sim.press(actions["skip"])
     assert sim.auto.status == "monitoring"
-    sim.c.change.assert_awaited_once()
+    sim.c.renewal.from_phone.assert_awaited_once()
+    sim.c.change.assert_not_awaited()
+    assert sim.send.await_count == 2
+
+
+async def test_no_answer_sends_only_one_reminder_and_ignores_late_approval(sim):
+    await sim.at(PROMPT, SESSION)
+    actions = sim.actions()
+    await sim.at(EXTEND - MINUTE, SESSION)
+    sim.send.assert_awaited_once()
+    sim.now = EXTEND  # A tap arriving before the timer callback has still missed the deadline.
+    await sim.press(actions["restart"])
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.status == "reminded" and not sim.auto.can_skip
+    assert sim.actions() == {} and sim.send.await_count == 2
+    assert "15:00" in sim.send.await_args.args[2]["message"]
+    assert sim.auto.manages(CAR, SESSION) and not sim.auto.manages(CAR, replace(SESSION, id=777))
+    await sim.press(actions["restart"])
+    await sim.press(actions["skip"])
+    sim.auto.close()
+    await sim.boot()
+    await sim.at(EXTEND + MINUTE, SESSION)
+    assert sim.auto.status == "reminded" and sim.send.await_count == 2
+    await sim.at(END)
+    assert sim.send.await_count == 2
+    sim.assert_no_attempts()
+
+
+async def test_failed_reminder_preserves_the_expiry_warning_without_a_retry(sim):
+    await sim.at(PROMPT, SESSION)
+    sim.send.side_effect = HomeAssistantError("offline")
+    await sim.at(EXTEND, SESSION)
+    sim.c.update_warnings.assert_called_once_with(sim.c.data)
+    assert not sim.auto.manages(CAR, SESSION)
+    await sim.at(EXTEND + MINUTE, SESSION)
+    assert sim.send.await_count == 2
+    sim.assert_no_attempts()
+
+
+async def test_legacy_approval_cannot_authorize_stop_and_restart_after_reboot(sim):
+    await sim.at(PROMPT, SESSION)
+    sim.auto.close()
+    sim.saved.update(status="approved")
+    sim.saved.pop("restart_max", None)
+    sim.saved.pop("restart_approved", None)
+    await sim.boot()
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.status == "reminded" and not sim.actions()
+    sim.assert_no_attempts()
+
+
+async def test_approval_does_not_follow_a_replacement_session(sim):
+    await sim.at(PROMPT, SESSION)
+    first = sim.actions()
+    await sim.approve()
+    replacement = replace(SESSION, id=777)
+    await sim.at(PROMPT + MINUTE, replacement)
+    assert sim.auto.status == "asking" and sim.actions()["restart"] != first["restart"]
+    await sim.press(first["restart"])
+    await sim.at(EXTEND, replacement)
+    assert sim.auto.status == "reminded"
+    sim.assert_no_attempts()
+
+
+async def test_dashboard_skip_revokes_phone_approval(sim):
+    await sim.at(PROMPT, SESSION)
+    await sim.approve()
+    await sim.auto.respond("skip", OWNER)
+    await sim.at(EXTEND, SESSION)
+    assert sim.auto.status == "skipped"
+    sim.assert_no_attempts()
 
 
 @pytest.mark.parametrize("approved", [True, False])
 async def test_decline_or_revoke_never_stops_and_resets_at_next_session(sim, approved):
     await sim.at(PROMPT, SESSION)
     if approved:
-        await sim.press(sim.actions()["yes"])
+        await sim.press(sim.actions()["restart"])
     await sim.press(sim.actions()["skip"])
     await sim.at(PROMPT + MINUTE)
     await sim.at(PROMPT + 2 * MINUTE, SESSION)
@@ -194,7 +290,7 @@ async def test_decline_or_revoke_never_stops_and_resets_at_next_session(sim, app
     assert sim.auto.status == "monitoring"
     await sim.at(CLOSE - 30 * MINUTE, replace(FINAL, id=850))
     assert sim.auto.status == "final"
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 async def test_no_current_parking_never_renews_or_generates_a_new_session(sim):
@@ -203,32 +299,35 @@ async def test_no_current_parking_never_renews_or_generates_a_new_session(sim):
     await sim.at(PROMPT, SESSION)
     stale = sim.actions()
     await sim.at(EXTEND)
-    await sim.press(stale["yes"])
+    await sim.press(stale["restart"])
     await sim.at(MORNING)
     assert sim.auto.enabled and sim.auto.status == "monitoring"
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 async def test_ignore_untrusted_and_stale_decisions(sim):
     await sim.at(PROMPT, SESSION)
     first = sim.actions()
-    await sim.press(first["yes"].replace("_yes", "_other_yes"))
-    await sim.press(first["yes"].replace("_yes", "_tomorrow"))
+    await sim.press(first["restart"].replace("_restart", "_other_restart"))
+    await sim.press(first["restart"].replace("_restart", "_tomorrow"))
+    await sim.press(first["restart"].replace("_restart", "_yes"))
+    with pytest.raises(ServiceValidationError):
+        await sim.auto.respond("restart", OWNER)
     for user, parent in [(None, None), ("other", None), (OWNER, "automation")]:
         await sim.press(first["skip"], user, parent)
-        await sim.press(first["yes"], user, parent)
+        await sim.press(first["restart"], user, parent)
     assert sim.auto.status == "asking"
     with pytest.raises(ServiceValidationError):
         await sim.auto.disable("other")
     await sim.at(PROMPT + MINUTE, replace(SESSION, id=777))
-    assert sim.actions()["yes"] != first["yes"]
-    await sim.press(first["yes"])
+    assert sim.actions()["restart"] != first["restart"]
+    await sim.press(first["restart"])
     await sim.press(first["skip"])
     assert sim.auto.status == "asking"
     await sim.auto.disable(OWNER)
     assert sim.saved == {}
-    await sim.press(first["yes"])
-    sim.c.change.assert_not_awaited()
+    await sim.press(first["restart"])
+    sim.assert_no_attempts()
 
 
 @pytest.mark.parametrize("decision", ["no_reply", "reject", "revoke"])
@@ -246,7 +345,7 @@ async def test_next_morning_impossible_without_explicit_current_approval(sim, de
     await sim.at(MORNING)
     await sim.press(actions["tomorrow"])
     await sim.at(MORNING + MINUTE)
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 async def test_morning_restart_is_one_use_and_resumes_renewals_after_ha_restart(sim):
@@ -257,16 +356,17 @@ async def test_morning_restart_is_one_use_and_resumes_renewals_after_ha_restart(
     sim.auto.close()
     await sim.boot()
     await sim.at(MORNING - MINUTE)
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
     await sim.at(MORNING)
     assert sim.writes == [("start_parking", {"confirm": True, "vehicle": CAR, "city_id": 7, "zone_id": 5})]
     await sim.press(actions["tomorrow"])
     await sim.at(MORNING + MINUTE)
     sim.c.change.assert_awaited_once()
     await sim.at(TOMORROW.end - 30 * MINUTE, TOMORROW)
-    assert set(sim.actions()) == {"yes", "skip"}
+    assert set(sim.actions()) == {"restart", "skip"}
+    await sim.approve()
     await sim.at(TOMORROW.end - 5 * MINUTE, TOMORROW)
-    assert [name for name, _ in sim.writes] == ["start_parking", "extend_parking"]
+    assert [name for name, _ in sim.writes] == ["start_parking", "renewal"]
     assert sim.writes[-1][1]["session_id"] == TOMORROW.id
 
 
@@ -286,7 +386,7 @@ async def test_fail_closed_at_next_day_preflight(sim, problem):
         *([TOMORROW] if problem == "new_session" else []),
     )
     assert sim.auto.status != "scheduled"
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 async def test_no_consent_prompt_if_tomorrow_has_no_paid_hours(sim):
@@ -296,27 +396,33 @@ async def test_no_consent_prompt_if_tomorrow_has_no_paid_hours(sim):
     assert sim.actions() == {}
     assert sim.auto.status != "offer"
     await sim.at(MORNING)
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
-@pytest.mark.parametrize("problem", ["rate", "delivery", "late", "two_sessions"])
+@pytest.mark.parametrize("problem", ["rate", "delivery", "late", "two_sessions", "ineligible", "offline"])
 async def test_missing_advance_notice_prevents_auto_charge(sim, problem):
     if problem == "rate":
         sim.c.stats.rates.return_value = []
     elif problem == "delivery":
         sim.send.side_effect = HomeAssistantError("offline")
+    elif problem == "ineligible":
+        sim.c.client.extension_info.side_effect = None
+        sim.c.client.extension_info.return_value = {"type": -2, "max_minutes": 180, "end_of_day": "18:00:00"}
+    elif problem == "offline":
+        sim.c.client.extension_info.side_effect = CelloError("offline")
     if problem == "two_sessions":
         await sim.at(PROMPT, SESSION, replace(SESSION, id=222))
     else:
         await sim.at(EXTEND - 4 * MINUTE if problem == "late" else PROMPT, SESSION)
     assert sim.auto.status == "blocked"
     await sim.at(EXTEND + MINUTE, SESSION)
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 @pytest.mark.parametrize("problem", ["network", "refresh", "stop", "terms", "changed_tariff", "phone"])
 async def test_no_action_when_preflight_fails(sim, problem):
     await sim.at(PROMPT, SESSION)
+    await sim.approve()
     if problem == "network":
         sim.c.client.tariffs.side_effect = CelloError("offline")
     elif problem == "refresh":
@@ -331,17 +437,18 @@ async def test_no_action_when_preflight_fails(sim, problem):
         sim.phone.disabled_by = "user"
     await sim.at(EXTEND, SESSION)
     assert sim.auto.status == "blocked"
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 @pytest.mark.parametrize("fresh", [None, replace(SESSION, id=123), replace(SESSION, end=CLOSE), SESSION])
 async def test_guard_rechecks_the_final_session_and_clock_before_post(sim, fresh):
     await sim.at(PROMPT, SESSION)
+    await sim.approve()
     sim.before_send = lambda row: fresh
     await sim.at(EXTEND, SESSION)
     assert not sim.writes
     assert sim.auto.status == "blocked"
-    sim.c.change.assert_awaited_once()
+    sim.c.renewal.from_phone.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -351,21 +458,23 @@ async def test_guard_rechecks_the_final_session_and_clock_before_post(sim, fresh
 async def test_unknown_payment_outcome_never_retries(sim, result):
     sim.reply = result
     await sim.at(PROMPT, SESSION)
+    await sim.approve()
     await sim.at(EXTEND, SESSION)
     assert sim.auto.status == "blocked" and not sim.auto.can_skip
     assert len(sim.writes) == 1
     await sim.at(EXTEND + MINUTE, SESSION)
-    sim.c.change.assert_awaited_once()
+    sim.c.renewal.from_phone.assert_awaited_once()
 
 
 async def test_interrupted_claim_is_never_retried(sim):
     await sim.at(PROMPT, SESSION)
+    await sim.approve()
     sim.auto.close()
     sim.saved.update(status="checking")
     await sim.boot()
     await sim.at(EXTEND, SESSION)
     assert sim.auto.status == "blocked"
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 async def test_timer_refreshes_and_only_one_job_can_run(sim):
@@ -386,11 +495,12 @@ async def test_timer_refreshes_and_only_one_job_can_run(sim):
     assert sim.auto.status == "off" and not sim.auto.enabled
     await sim.auto._wake(EXTEND)
     assert not jobs
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 async def test_skip_during_fresh_tariff_check_vetoes_post(sim):
     await sim.at(PROMPT, SESSION)
+    await sim.approve()
     skip = sim.actions()["skip"]
     checking, proceed = asyncio.Event(), asyncio.Event()
 
@@ -407,8 +517,7 @@ async def test_skip_during_fresh_tariff_check_vetoes_post(sim):
         await asyncio.sleep(0)
         proceed.set()
         await asyncio.gather(job, decline)
-    sim.c.change.assert_not_awaited()
-    assert not sim.writes
+    sim.assert_no_attempts()
 
 
 @pytest.mark.parametrize("kind", ["skip", "cancel", "disable"])
@@ -418,6 +527,7 @@ async def test_owner_can_veto_until_the_final_guard(sim, kind):
         when, rows, action = MORNING, [], sim.actions()["cancel"]
     else:
         await sim.at(PROMPT, SESSION)
+        await sim.approve()
         when, rows, action = EXTEND, [SESSION], sim.actions()["skip"]
     checking, proceed = asyncio.Event(), asyncio.Event()
 
@@ -425,9 +535,11 @@ async def test_owner_can_veto_until_the_final_guard(sim, kind):
         assert sim.auto.status == "checking"
         checking.set()
         await proceed.wait()
-        return await sim.change(*args, **kwargs)
+        return await original(*args, **kwargs)
 
-    sim.c.change.side_effect = paused
+    operation = sim.c.change if kind == "cancel" else sim.c.renewal.from_phone
+    original = operation.side_effect
+    operation.side_effect = paused
     async with asyncio.timeout(2):
         job = asyncio.create_task(sim.at(when, *rows))
         await checking.wait()
@@ -448,7 +560,7 @@ async def test_end_of_day_offer_survives_seconds_of_provider_rounding(sim):
     await sim.at(CLOSE + MINUTE)
     assert sim.auto.status == "scheduled"
     assert sim.send.await_count == sent
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 async def test_early_rounding_preserves_end_of_day_notice(sim):
@@ -457,11 +569,12 @@ async def test_early_rounding_preserves_end_of_day_notice(sim):
     await sim.at(early.end)
     await sim.at(CLOSE)
     assert set(sim.actions()) == {"tomorrow", "cancel"}
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 async def test_failed_durable_claim_cannot_be_followed_by_a_post(sim):
     await sim.at(PROMPT, SESSION)
+    await sim.approve()
 
     def failed_claim(state):
         if state["status"] == "checking":
@@ -471,7 +584,7 @@ async def test_failed_durable_claim_cannot_be_followed_by_a_post(sim):
     sim.store.async_save.side_effect = failed_claim
     await sim.at(EXTEND, SESSION)
     assert sim.auto.status == "blocked"
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 @pytest.mark.parametrize("problem", ["other_user", "two_devices", "unregistered_car", "stale_data"])
@@ -489,11 +602,11 @@ async def test_enabling_requires_owned_phone_and_car(sim, problem):
     with pytest.raises(ServiceValidationError):
         await sim.auto.enable(OWNER)
     assert not sim.auto.enabled
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 async def planned(sim, auto_extend, *, session=SESSION, guard=lambda p: True, fail=False):
-    """Replace only the scheduled start. Renewal attempts continue through Simulation.change."""
+    """Replace only the scheduled start. Renewal attempts continue through Simulation.renew."""
     params = {
         "vehicle": session.vehicle,
         "city_id": session.city_id,
@@ -537,7 +650,7 @@ async def test_plan_skip_binds_to_transaction_through_reboot_and_manual_extensio
     await sim.at(CLOSE)
     assert sim.auto.enabled and sim.auto.attributes["plan_auto_extend"] is None
     await sim.at(TOMORROW.end - 30 * MINUTE, TOMORROW)
-    assert set(sim.actions()) == {"yes", "skip"}
+    assert set(sim.actions()) == {"restart", "skip"}
 
 
 async def test_temporary_renewal_matches_one_session_and_restores_off_after_extension(sim):
@@ -545,10 +658,11 @@ async def test_temporary_renewal_matches_one_session_and_restores_off_after_exte
     await planned(sim, True)
     assert sim.auto.enabled and sim.auto.attributes["plan_auto_extend"] is True
     await sim.at(PROMPT, SESSION)
+    await sim.approve()
     sim.auto.close()
     await sim.boot()
     await sim.at(EXTEND, SESSION)
-    assert [action for action, _ in sim.writes] == ["extend_parking"]
+    assert [action for action, _ in sim.writes] == ["renewal"]
     await sim.at(CLOSE - 30 * MINUTE, FINAL)
     assert sim.auto.status == "final"
     await sim.at(CLOSE)
@@ -581,6 +695,7 @@ async def test_plan_matching_standing_preference_keeps_it(sim):
     await planned(sim, True)
     await sim.at(PROMPT, SESSION)
     assert sim.auto.status == "asking" and sim.auto.attributes["plan_auto_extend"] is None
+    await sim.approve()
     await sim.at(EXTEND, SESSION)
     assert len(sim.writes) == 1
     await sim.at(CLOSE)
@@ -591,7 +706,7 @@ async def test_plan_cannot_move_an_existing_preference_or_replace_another_owner(
     car2 = replace(SESSION, vehicle="00000002")
     with pytest.raises(ServiceValidationError):
         await planned(sim, True, session=car2)
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
     previous = sim.saved.copy()
     await planned(sim, False, session=car2)
     assert sim.saved == previous
@@ -628,7 +743,7 @@ async def test_plan_memory_must_be_durable_before_starting(sim):
     sim.store.async_save.side_effect = OSError()
     with pytest.raises(OSError):
         await planned(sim, False)
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
 async def test_pending_plan_reconciles_before_a_concurrent_renewal_job(sim):
@@ -678,17 +793,19 @@ async def test_unverified_plan_never_turns_on_a_disabled_switch(sim):
 
 async def test_extension_respects_budget_and_reports_specific_reason(sim):
     await sim.at(PROMPT, SESSION)
-    sim.c.change = AsyncMock(side_effect=automatic.SpendingBlocked("מגבלה חודשית"))
+    await sim.approve()
+    sim.c.renewal.from_phone = AsyncMock(side_effect=automatic.SpendingBlocked("מגבלה חודשית"))
     await sim.at(EXTEND, SESSION)
     assert not sim.writes and sim.auto.status == "blocked"
     assert "מגבלה חודשית" in sim.send.await_args.args[2]["message"]
     await sim.at(EXTEND + MINUTE, SESSION)
-    sim.c.change.assert_awaited_once()
+    sim.c.renewal.from_phone.assert_awaited_once()
 
 
 async def _fail_extension(sim):
     sim.reply = HomeAssistantError("provider details must stay private")
     await sim.at(PROMPT, SESSION)
+    await sim.approve()
     await sim.at(EXTEND, SESSION)
     assert sim.auto.status == "blocked"
     assert sim.send.await_count == 2
@@ -723,19 +840,20 @@ async def test_early_alert_keeps_expiry_fallback(sim):
     await sim.at(PROMPT, SESSION)
     assert sim.auto.status == "blocked"
     assert not sim.auto.manages(CAR, SESSION)
-    sim.c.change.assert_not_awaited()
+    sim.assert_no_attempts()
 
 
-async def test_verified_renewal_sends_one_success_with_end_time_and_same_tag(sim):
+async def test_verified_renewal_sends_one_success_with_same_tag(sim):
     sim.reply = {"verified": True, "app_verified": True, "vehicle": CAR, "parking": FINAL.summary()}
     await sim.at(PROMPT, SESSION)
+    await sim.approve()
     tag = sim.send.await_args.args[2]["data"]["tag"]
     await sim.at(EXTEND, SESSION)
     await sim.at(EXTEND + MINUTE, FINAL)
     assert sim.send.await_count == 2
     success = sim.send.await_args.args[2]
-    assert success["title"] == "Cello · החניה הוארכה"
-    assert "18:00" in success["message"] and success["data"]["tag"] == tag
+    assert success["title"] == "Cello"
+    assert success["message"] == "החניה הוארכה" and success["data"]["tag"] == tag
     assert "actions" not in success["data"]
     sim.c.client.active.assert_not_awaited()
     sim.c.client.app_active.assert_not_awaited()

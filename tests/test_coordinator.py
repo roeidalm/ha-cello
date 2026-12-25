@@ -673,3 +673,191 @@ async def test_user_action_still_triggers_ordinary_notification(parking):
     event, data = parking.hass.bus.async_fire.call_args.args
     assert event == "cello_parking_result" and data["status"] == "verified"
     assert "notification_source" not in data
+
+
+RENEW = {**CONFIRM, "vehicle": CAR, "session_id": SESSION.id}
+REPLACEMENT = replace(SESSION, id=988, start=NOW, end=NOW + timedelta(hours=3))
+
+
+def _renewal_events(parking):
+    return [
+        payload
+        for event, payload in (call.args for call in parking.hass.bus.async_fire.call_args_list)
+        if event == "cello_parking_result"
+    ]
+
+
+@pytest.fixture
+async def renewal_quote(parking, monkeypatch):
+    monkeypatch.setattr("custom_components.cello.manual_renewal._now", lambda: NOW)
+    parking.auto._calendar = AsyncMock(return_value=())
+    parking.client.tariffs.return_value = [
+        {**RATE, "EndAt": "19:00", "CategoryTypeName": "אורח", "ParkingMaxTime": 180}
+    ]
+    parking.client.extension_info.return_value = {"type": 0, "end_of_day": "19:00:00", "max_minutes": 180}
+    preview = await parking.renewal.request(RENEW, "testuser")
+    parking.client.change.assert_not_awaited()
+    assert not _renewal_events(parking) and not parking.stop_request
+    assert preview["pending"] is True and preview["renewal_id"]
+    assert datetime.fromisoformat(preview["expires_at"]) == NOW + timedelta(seconds=60)
+    assert datetime.fromisoformat(preview["closes_at"]) == NOW.replace(hour=19, minute=0)
+    assert preview["vehicle"] == CAR and preview["session_id"] == SESSION.id
+    assert datetime.fromisoformat(preview["ends"]) == SESSION.end
+    assert preview["price"] == RATE["HourPrice"] and preview["max_minutes"] == 180
+    return {**RENEW, "renewal_id": preview["renewal_id"]}
+
+
+@pytest.mark.parametrize(
+    ("user", "changed"),
+    [
+        (None, {}),
+        ("different-user", {}),
+        ("testuser", {"confirm": False}),
+        ("testuser", {"renewal_id": "unknown"}),
+        ("testuser", {"vehicle": OTHER}),
+        ("testuser", {"session_id": SESSION.id + 1}),
+    ],
+)
+async def test_renewal_requires_the_exact_approval(parking, renewal_quote, user, changed):
+    with pytest.raises(HomeAssistantError):
+        await parking.renewal.confirm({**renewal_quote, **changed}, user)
+    parking.client.change.assert_not_awaited()
+    assert not _renewal_events(parking)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "selection",
+        "disagree",
+        "stale",
+        "stale_read",
+        "removed",
+        "price",
+        "ineligible",
+        "short",
+        "limit",
+        "cooldown",
+        "expiry",
+    ],
+)
+async def test_renewal_revalidates_before_stop(parking, renewal_quote, reason, monkeypatch):
+    client = parking.client
+    if reason == "selection":
+        await parking.choose("vehicle", OTHER)
+    elif reason == "disagree":
+        client.app_active.return_value = []
+    elif reason == "stale":
+        client.active.return_value = client.app_active.return_value = [EXTENDED]
+    elif reason == "stale_read":
+        client.app_active.return_value = [replace(SESSION, server_time=NOW - timedelta(minutes=5))]
+    elif reason == "removed":
+        client.vehicles.return_value = [OTHER]
+    elif reason == "price":
+        client.tariffs.return_value[0]["HourPrice"] += 1
+    elif reason == "ineligible":
+        client.extension_info.return_value["type"] = -2
+    elif reason == "short":
+        client.extension_info.return_value["max_minutes"] = 10
+    elif reason == "limit":
+        parking.preferences.enforce = AsyncMock(side_effect=CelloError("limit"))
+    elif reason == "cooldown":
+        parking._completed[("start_parking", CAR)] = float("inf")
+    elif reason == "expiry":
+
+        async def expire_during_read():
+            monkeypatch.setattr("custom_components.cello.manual_renewal.monotonic", lambda: float("inf"))
+            return [SESSION]
+
+        client.app_active.side_effect = expire_during_read
+    with pytest.raises(HomeAssistantError):
+        await parking.renewal.confirm(renewal_quote, "testuser")
+    parking.client.change.assert_not_awaited()
+    assert not _renewal_events(parking)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "history_failed",
+        "stop_failed",
+        "stop_disagrees",
+        "start_failed",
+        "start_disagrees",
+        "start_offer",
+        "wrong_car",
+        "wrong_zone",
+        "wrong_rate",
+        "same_id",
+        "unchanged_end",
+        "duplicate",
+    ],
+)
+async def test_one_result_per_renewal_and_no_replay(parking, renewal_quote, case):
+    client = parking.client
+    changes = {
+        "wrong_car": {"vehicle": OTHER},
+        "wrong_zone": {"zone_id": 13},
+        "wrong_rate": {"tariff_id": 3},
+        "same_id": {"id": SESSION.id},
+        "unchanged_end": {"end": SESSION.end},
+    }
+
+    async def write(action, vehicle, city, zone, before, code):
+        assert (vehicle, city, zone, code) == (CAR, 5, 12, None)
+        assert not _renewal_events(parking)
+        assert parking._lock.locked() and CAR in parking._changing
+        if action == "stop_parking":
+            assert before == SESSION
+            if case == "success":
+                async with asyncio.timeout(1):
+                    with pytest.raises(HomeAssistantError):
+                        await parking.renewal.confirm(renewal_quote, "testuser")
+            if case == "stop_failed":
+                raise CelloError("stop failed")
+            client.active.return_value = []
+            if case != "stop_disagrees":
+                client.app_active.return_value = []
+            client.active.reset_mock()
+            client.app_active.reset_mock()
+            return
+        assert action == "start_parking" and before is None
+        client.active.assert_awaited()
+        client.app_active.assert_awaited()
+        if case == "start_failed":
+            raise CelloError("start failed")
+        if case == "start_offer":
+            raise ConfirmationNeeded("private message", "private code")
+        rows = [replace(REPLACEMENT, **changes.get(case, {}))]
+        if case == "duplicate":
+            rows.append(replace(REPLACEMENT, id=989))
+        client.active.return_value = rows
+        if case != "start_disagrees":
+            client.app_active.return_value = rows
+
+    client.change.side_effect = write
+    verified = case in ("success", "history_failed")
+    if case == "history_failed":
+        parking.stats.update = AsyncMock(side_effect=TimeoutError())
+    if verified:
+        response = await parking.renewal.confirm(renewal_quote, "testuser")
+        assert response["verified"] and response["app_verified"]
+        assert response["parking"] == REPLACEMENT.summary()
+        assert parking.selected == REPLACEMENT
+    else:
+        with pytest.raises(HomeAssistantError):
+            await parking.renewal.confirm(renewal_quote, "testuser")
+    with pytest.raises(HomeAssistantError):
+        await parking.renewal.confirm(renewal_quote, "testuser")
+    expected = ["stop_parking"] if case.startswith("stop_") else ["stop_parking", "start_parking"]
+    assert [call.args[0] for call in client.change.await_args_list] == expected
+    [result] = _renewal_events(parking)
+    assert result["action"] == "extend_parking"
+    assert result["status"] == ("verified" if verified else "unverified")
+    if not verified:
+        stage = "stop_unknown" if case.startswith("stop_") else "restart_unknown"
+        assert result["detail"] == coordinator.EXTENSION_REASONS[stage]
+        assert result["renewal_issue"] == f"extension_{stage}"
+    assert "notification_source" not in result and renewal_quote["renewal_id"] not in repr(result)
+    assert not parking.offer_active and "private" not in repr(result)

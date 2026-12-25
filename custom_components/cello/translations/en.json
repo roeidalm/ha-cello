@@ -217,6 +217,54 @@
         }
       }
     },
+    "request_renewal": {
+      "name": "Review a single renewal",
+      "description": "Check eligibility and price without changing the parking session.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "vehicle": {
+          "name": "Vehicle",
+          "description": "Plate as listed in Cello. Defaults to the selected vehicle."
+        },
+        "session_id": {
+          "name": "Session ID",
+          "description": "Restrict the request to this active session."
+        },
+        "confirm": {
+          "name": "Review terms",
+          "description": "Request a preview only."
+        }
+      }
+    },
+    "confirm_renewal": {
+      "name": "Confirm stop and restart",
+      "description": "End the current session for billing and start another after verification. If the start fails, parking may be uncovered.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Required if several accounts are loaded."
+        },
+        "vehicle": {
+          "name": "Vehicle",
+          "description": "Plate as listed in Cello. Defaults to the selected vehicle."
+        },
+        "session_id": {
+          "name": "Session ID",
+          "description": "Restrict the request to this active session."
+        },
+        "confirm": {
+          "name": "Confirm action",
+          "description": "Required. May incur charges or end coverage."
+        },
+        "renewal_id": {
+          "name": "Approval ID",
+          "description": "Use the single-use ID from the preview within 60 seconds."
+        }
+      }
+    },
     "extend_parking": {
       "name": "Extend parking",
       "description": "Requests an extension at the active location, subject to Cello approval.",
@@ -387,7 +435,8 @@
           "name": "Minutes before start (0, 5, 10, 15, 30 or 60)"
         },
         "auto_extend": {
-          "name": "Auto-extend the scheduled session"
+          "name": "Ask for iPhone approval for each renewal",
+          "description": "The paired iPhone receives a request 30 minutes before parking ends. Only explicit approval for this session allows the system to end it for billing and request a paid restart 5 minutes before expiry. Without a reply, it sends a reminder only, with no extra charge."
         },
         "plan_id": {
           "name": "Schedule ID"
@@ -686,8 +735,8 @@
       }
     },
     "set_renewal": {
-      "name": "Automatic renewal by vehicle",
-      "description": "Enable or disable automatic paid parking renewal for one vehicle.",
+      "name": "Renewal requests by vehicle",
+      "description": "The paired iPhone receives a request 30 minutes before parking ends. Only explicit approval for this session allows the system to end it for billing and request a paid restart 5 minutes before expiry. Without a reply, it sends a reminder only, with no extra charge.",
       "fields": {
         "config_entry_id": {
           "name": "Account"
@@ -696,16 +745,16 @@
           "name": "Vehicle number"
         },
         "enabled": {
-          "name": "Allow paid renewal without a response"
+          "name": "Send approval requests to this vehicle’s paired iPhone"
         },
         "confirm": {
-          "name": "Confirm change"
+          "name": "Confirm the setting change only"
         }
       }
     },
     "renewal_action": {
-      "name": "Respond to a parking prompt",
-      "description": "Skip renewal, approve a morning start or cancel it for the specified vehicle.",
+      "name": "Skip a renewal or manage a morning start",
+      "description": "Skip a renewal, approve a morning start or cancel it. Only the paired iPhone can approve renewal five minutes before expiry.",
       "fields": {
         "config_entry_id": {
           "name": "Account"

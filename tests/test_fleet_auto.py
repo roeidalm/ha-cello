@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-from custom_components.cello import automatic, coordinator, fleet_auto, planner
+from custom_components.cello import automatic, coordinator, fleet_auto, manual_renewal, planner
 from custom_components.cello.api import ISRAEL, CelloClient, CelloError, ConfirmationNeeded, Parking
 
 A, B = "00001001", "00002001"
@@ -66,7 +66,9 @@ class Simulation:
         patch.setattr(coordinator, "async_call_later", Mock())
         patch.setattr(fleet_auto, "Store", Mock(return_value=self.store))
         patch.setattr(fleet_auto, "async_at_started", Mock())
+        patch.setattr(manual_renewal, "_now", lambda: self.now)
         self.api = Mock(spec=CelloClient)
+        self.api.extension_info.return_value = {"type": 0, "max_minutes": 180, "end_of_day": "18:00:00"}
         self.api.vehicles.return_value = [A, B]
         self.api.tariffs.return_value = [WEEK, FRIDAY]
         self.api.locations.return_value = {7: ("עיר", {5: "מרכז"})}
@@ -116,12 +118,23 @@ class Simulation:
         self.api.active.return_value = self.api.app_active.return_value = rows
 
     async def change(self, action, car, city, zone, before, code):
-        assert action in ("extend_parking", "start_parking")
+        assert action in ("stop_parking", "start_parking")
         assert self.c._changing == {car}
         await asyncio.sleep(0)
         if before:
             assert self.saved["profiles"][car]["status"] == "checking"
-            current = replace(before, end=CLOSE)
+            assert action == "stop_parking" and before.vehicle == car
+            self.sessions([p for p in self.c.data if p.vehicle != car])
+            return
+        if self.now.date() == DUE.date():
+            assert action == "start_parking" and not any(p.vehicle == car for p in self.c.data)
+            current = replace(
+                SESSIONS[int(car == B)],
+                id=101 + int(car == B),
+                start=self.now,
+                server_time=self.now,
+                end=CLOSE,
+            )
         else:
             current = Parking(
                 31 + int(car == B),
@@ -203,7 +216,8 @@ async def test_legacy_preference_migrates_on_first_edit_without_reprompt_or_plan
     sim.api.change.assert_not_awaited()
 
 
-async def test_two_parallel_prompts_approved_and_default_renewal_verified_individually(sim):
+@pytest.mark.parametrize("approve_first", [True, False])
+async def test_two_parallel_prompts_and_one_verified_result_per_approval(sim, approve_first):
     await sim.enable()
     await sim.at(ASK, SESSIONS)
     assert sim.a.status == sim.b.status == "asking"
@@ -215,24 +229,37 @@ async def test_two_parallel_prompts_approved_and_default_renewal_verified_indivi
         "nonce" not in p and "owner" not in p and "phone" not in p for p in sim.fleet.profiles.values()
     )
     await sim.press(sim.b, "skip", owner="stranger")
-    await sim.press(sim.b, "yes")
+    await sim.press(sim.b, "restart")
     assert sim.fleet.status == "asking" and sim.b.status == "approved"
+    await sim.press(sim.a, "yes")
+    assert sim.a.status == "asking"
+    if approve_first:
+        await sim.press(sim.a, "restart")
+    await sim.boot()
+    assert sim.send.await_count == 2 and sim.b.status == "approved"
     await sim.at(DUE, SESSIONS)
-    assert {c.args[1] for c in sim.api.change.await_args_list} == {A, B}
-    assert sim.api.change.await_count == 2
-    assert sim.api.app_active.await_count == sim.api.active.await_count == 4
-    assert sim.a.status == sim.b.status == "monitoring"
-    assert all(p.end == CLOSE for p in sim.c.data)
-    successes = [c.args[2] for c in sim.send.await_args_list if c.args[2]["title"] == "Cello · החניה הוארכה"]
-    assert len(successes) == 2 and all("18:00" in message["message"] for message in successes)
-    assert {s["data"]["tag"] for s in successes} == {p["data"]["tag"] for p in prompts}
+    approved = {A, B} if approve_first else {B}
+    ops = [c.args[:2] for c in sim.api.change.await_args_list]
+    assert {car for op, car in ops} == approved
+    assert all([op for op, car in ops if car == key] == ["stop_parking", "start_parking"] for key in approved)
+    assert sim.api.app_active.await_count == sim.api.active.await_count == len(approved) * 3
+    assert sim.b.status == "monitoring"
+    assert sim.a.status == ("monitoring" if approve_first else "reminded")
+    assert all(p.end == (CLOSE if p.vehicle in approved else END) for p in sim.c.data)
+    terminal = [c.args[2] for c in sim.send.await_args_list[2:]]
+    assert len(terminal) == 2
+    assert sum(message["message"] == "החניה הוארכה" for message in terminal) == len(approved)
+    if not approve_first:
+        assert sum("תזכורת" in message["title"] for message in terminal) == 1
+    assert {s["data"]["tag"] for s in terminal} == {p["data"]["tag"] for p in prompts}
     events = [
         c.args[1] for c in sim.c.hass.bus.async_fire.call_args_list if c.args[0] == "cello_parking_result"
     ]
-    assert {e["vehicle"] for e in events} == {A, B}
-    assert all(e["notification_source"] == "renewal" for e in events)
+    assert len(events) == len(approved) and {e["vehicle"] for e in events} == approved
+    assert all(e["notification_source"] == "renewal" and e["action"] == "extend_parking" for e in events)
     await sim.boot()
-    assert sim.api.change.await_count == 2
+    assert sim.api.change.await_count == len(ops)
+    assert sim.send.await_count == 4
 
 
 async def test_skip_disable_and_pending_stop_for_one_vehicle_leave_other_running(sim):
@@ -242,15 +269,18 @@ async def test_skip_disable_and_pending_stop_for_one_vehicle_leave_other_running
     await sim.fleet.disable(OWNER)
     assert set(sim.saved["profiles"]) == {B}
     assert not sim.fleet.manages(A) and sim.fleet.manages(B)
+    await sim.press(sim.b, "restart")
     sim.c.stop_request = SimpleNamespace(parking=SESSIONS[0])
     await sim.at(DUE, SESSIONS)
-    sim.api.change.assert_awaited_once()
-    assert sim.api.change.await_args.args[1] == B
+    assert [call.args[1] for call in sim.api.change.await_args_list] == [B, B]
 
 
 async def test_confirmation_for_first_car_does_not_interrupt_second_car_renewal(sim):
     await sim.enable()
     await sim.at(ASK, SESSIONS)
+
+    await sim.press(sim.a, "restart")
+    await sim.press(sim.b, "restart")
 
     async def request(action, car, *args):
         if car == A:
@@ -259,9 +289,9 @@ async def test_confirmation_for_first_car_does_not_interrupt_second_car_renewal(
 
     sim.api.change.side_effect = request
     await sim.at(DUE, SESSIONS)
-    assert sim.c.has_offer(A) and not sim.c.has_offer(B)
+    assert not sim.c.has_offer(A) and not sim.c.has_offer(B)
     assert sim.a.status == "blocked" and sim.b.status == "monitoring"
-    assert sim.api.change.await_count == 2
+    assert sim.api.change.await_count == 3
     assert {p.vehicle: p.end for p in sim.c.data} == {A: END, B: CLOSE}
 
 
@@ -309,11 +339,12 @@ async def test_multiple_phones_honor_assignment_and_reject_retargeted_approvals(
     await sim.enable()
     await sim.at(ASK, SESSIONS)
     assert {call.args[1] for call in sim.send.await_args_list} == {"mobile_app_first", "mobile_app_second"}
+    await sim.press(sim.a, "restart")
+    await sim.press(sim.b, "restart")
     sim.c.fleet.check_owner.side_effect = lambda car, owner: binding(A, owner)
     await sim.at(DUE, SESSIONS)
     assert sim.b.status == "blocked"
-    sim.api.change.assert_awaited_once()
-    assert sim.api.change.await_args.args[1] == A
+    assert [call.args[1] for call in sim.api.change.await_args_list] == [A, A]
 
 
 async def test_profile_identity_must_match_before_restoring_or_saving(sim):
@@ -329,6 +360,8 @@ async def test_profile_identity_must_match_before_restoring_or_saving(sim):
 async def test_cross_owner_slug_collision_invalidates_renewal_and_plans(sim):
     await sim.enable()
     await sim.at(ASK, SESSIONS)
+    await sim.press(sim.a, "restart")
+    await sim.press(sim.b, "restart")
     collision = sim.phone("FIRST")
     collision.data["user_id"] = "other"
     sim.c.hass.config_entries.async_entries.return_value.append(collision)
@@ -348,10 +381,10 @@ async def test_admin_revoked_blocks_legacy_extension_but_retains_veto_and_disabl
     sim.c.hass.auth.async_get_user.return_value.is_admin = False
     with pytest.raises(ServiceValidationError):
         await sim.b.enable(OWNER)
-    await sim.press(sim.a, "yes")
+    await sim.press(sim.a, "restart")
     assert sim.a.status == "asking"
     await sim.at(DUE, SESSIONS)
-    assert sim.a.status == "blocked"
+    assert sim.a.status == "reminded"
     await sim.a.disable(OWNER)
     assert not sim.a.enabled
     sim.api.change.assert_not_awaited()
@@ -361,6 +394,8 @@ async def test_admin_revoked_blocks_legacy_extension_but_retains_veto_and_disabl
 async def test_failed_renewal_readback_suspends_both_controllers_before_dispatch(sim, damage):
     await sim.enable()
     await sim.at(ASK, SESSIONS)
+    await sim.press(sim.a, "restart")
+    await sim.press(sim.b, "restart")
     if damage == "drop_write":
         sim.store.async_save.side_effect = None
     elif damage == "missing":
@@ -416,6 +451,7 @@ async def test_only_failed_safety_notification_triggers_fallback_for_the_same_se
     await sim.a.enable(OWNER)
     await sim.drain()
     await sim.at(ASK, [SESSIONS[0]])
+    await sim.press(sim.a, "restart")
     sim.api.change.side_effect = CelloError("private details")
     if phone_error:
         sim.send.side_effect = HomeAssistantError("mobile service error")
@@ -444,6 +480,7 @@ async def test_confirmed_follow_on_updates_status_without_a_second_parking_resul
     await sim.a.enable(OWNER)
     await sim.drain()
     await sim.at(ASK, [SESSIONS[0]])
+    await sim.press(sim.a, "restart")
     sim.api.change.side_effect = CelloError("private details")
     await sim.at(DUE, [SESSIONS[0]])
     await sim.at(END)

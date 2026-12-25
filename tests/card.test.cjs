@@ -584,10 +584,55 @@ test("parallel sessions, costs, plans and renewal are shown for the right vehicl
   assert.deepEqual(calls, []);
 });
 
-test("renewal settings and decisions use explicit vehicles and reject stale paid consent", async () => {
+test("renewal prompts, one-time consent and reminders are distinct for the selected vehicle", () => {
+  const { card, states, profiles, calls } = garage();
+  states["select.cello_vehicle"].state = secondCar;
+  const profile = profiles[secondCar];
+  profile.prompt_at = "2030-02-07T17:12:00+02:00";
+  profile.extends_at = "2030-02-07T17:37:00+02:00";
+  assert.match(card.renewal(), /בקשת אישור ב־17:12.*רק באישור חד־פעמי באייפון.*17:37.*תזכורת בלבד/s);
+  profile.status = "asking";
+  assert.match(card.renewal(), /ממתינה לאישור באייפון.*ללא תשובה.*ללא חיוב נוסף.*data-do="skip"/s);
+  profile.status = "approved";
+  assert.match(card.renewal(), /התקבל אישור חד־פעמי.*17:37.*לחיוב.*בתשלום.*ביטול ההארכה שאושרה/s);
+  assert.doesNotMatch(card.renewal(), /ללא תשובה/);
+  profile.status = "reminded";
+  profile.reminder_sent = true;
+  profile.extends_at = null;
+  assert.match(card.renewal(), /נשלחה תזכורת 5 דקות.*לא הוארכה.*״הארכה״ לאישור ידני/s);
+  assert.doesNotMatch(card.renewal(), /data-do="skip"|נסגור את החניה/);
+  profile.reminder_sent = false;
+  assert.doesNotMatch(card.renewal() + card.activeCars(), /נשלחה תזכורת/);
+  profile.status = "skipped";
+  assert.match(card.renewal(), /לא תתבצע הארכה.*שעת הסיום המקורית/s);
+  assert.doesNotMatch(card.renewal(), /data-do="skip"|נסגור את החניה/);
+  profile.plan_auto_extend = false;
+  assert.match(card.renewal(), /בקשות הארכה כבויות/);
+  assert.deepEqual(calls, []);
+});
+
+test("a recurring plan enables prompts only, requiring a separate iPhone approval for each restart", async () => {
+  const { card } = garage();
+  card.draft = { ...place, vehicle: secondCar, weekly: true, weekdays: [5], time: "opening",
+    date: "2030-02-08", auto_extend: true, reminder_minutes: 0 };
+  card.cities = card.zones = card.tariffs = [];
+  card.drawForm();
+  assert.match(card.html, /name="auto_extend" checked.*לבקש באייפון אישור לכל הארכה/s);
+  card.read = async (service, args) => {
+    assert.equal(service, "preview_plan");
+    return { ...args, next_at: next, rates: [], location: "מערב" };
+  };
+  await card.reviewSchedule();
+  assert.match(card.html, /בקשות הארכה באייפון.*30 דקות.*אישור חד־פעמי.*5 דקות.*תזכורת בלבד.*ללא חיוב נוסף/s);
+  card.draft.auto_extend = false;
+  await card.reviewSchedule();
+  assert.doesNotMatch(card.html, /אישור חד־פעמי|תזכורת בלבד/);
+});
+
+test("renewal settings and decisions use explicit vehicles and reject stale requests", async () => {
   const { card, states, calls, profiles } = garage();
   await card.action("switch", firstCar);
-  assert.match(card.html, /000001.*30 דקות.*5 דקות.*אישור הארכות בתשלום/s);
+  assert.match(card.html, /000001.*30 דקות.*אייפון.*5 דקות.*תזכורת בלבד.*הפעלת בקשות אישור/s);
   states["select.cello_vehicle"].state = secondCar;
   await assert.rejects(card.action("enable"), /השתנו/);
   await assert.rejects(card.action("skip", firstCar), /השתנתה/);
@@ -640,10 +685,127 @@ test("a Cello offer for another vehicle never exposes a paid approval", async ()
   await assert.rejects(card.action("payOffer"), /השתנו/);
 });
 
+function renewalPreview(overrides = {}) {
+  return {
+    vehicle: firstCar,
+    session_id: 10,
+    renewal_id: "demo-renewal",
+    pending: true,
+    expires_at: "2030-02-07T17:01:00+02:00",
+    ends: new Date(end).toISOString(),
+    price: 3,
+    max_minutes: 180,
+    closes_at: night.closes_at,
+    ...overrides,
+  };
+}
+
+test("a one-time renewal previews the stop and restart, then confirms once with one success notice", async () => {
+  const { card, sessions, calls } = garage();
+  sessions[0].location = "עיר <מרכז>";
+  const notices = [];
+  card.notice = (message) => notices.push(message);
+  card.read = Card.prototype.read;
+  card.service = Card.prototype.service;
+  card.ha.callWS = async (msg) => {
+    assert.equal(msg.domain, "cello");
+    calls.push([msg.service, { ...msg.service_data }]);
+    if (msg.service === "request_renewal") {
+      assert.equal(msg.return_response, true);
+      return { response: renewalPreview() };
+    }
+    assert.equal(msg.service, "confirm_renewal");
+  };
+  const target = { vehicle: firstCar, session_id: 10, confirm: true };
+  await card.action("extend");
+  assert.deepEqual(calls, [["request_renewal", target]]);
+  assert.deepEqual(notices, []);
+  assert.match(card.html, /000001.*עיר &lt;מרכז&gt;.*17:42.*3\.00 ₪.*180 דקות.*19:00/s);
+  assert.match(card.html, /תיסגר לחיוב.*חניה חדשה בתשלום.*פער ללא כיסוי.*אישור סיום והפעלה מחדש/s);
+  assert.doesNotMatch(card.html, /demo-renewal|data-do="payStop"/);
+  await card.action("payExtend");
+  assert.equal(card.dialog.open, false);
+  await assert.rejects(card.action("payExtend"), /האישור פג/);
+  assert.deepEqual(calls, [
+    ["request_renewal", target],
+    ["confirm_renewal", { ...target, renewal_id: "demo-renewal" }],
+  ]);
+  assert.deepEqual(notices, ["החניה הוארכה"]);
+});
+
+test("a missing, expired or mismatched preview cannot authorize a stop", async () => {
+  for (const bad of [
+    { pending: false },
+    { vehicle: secondCar },
+    { session_id: 11 },
+    { ends: next },
+    { renewal_id: "" },
+    { expires_at: today },
+    { expires_at: null },
+    { price: 0 },
+    { price: 5 },
+    { max_minutes: null },
+    { closes_at: end },
+  ]) {
+    const { card } = garage();
+    card.read = async () => renewalPreview(bad);
+    await assert.rejects(card.action("extend"), /הארכה/);
+    assert.equal(card.html, undefined);
+    await assert.rejects(card.action("payExtend"), /האישור פג/);
+  }
+});
+
+test("stale renewal details during review and after opening prevent payment", async () => {
+  for (const change of [
+    ({ states }) => (states["select.cello_vehicle"].state = secondCar),
+    ({ states }) => (states["binary_sensor.cello_parking_active"].state = "unavailable"),
+    ({ states }) => (states["sensor.cello_parking_ends"].state = next),
+    ({ states }) => (states["binary_sensor.cello_stop_pending"] = { state: "on" }),
+    ({ sessions }) => (sessions[0].session_id = 99),
+    ({ sessions }) => (sessions[0].ends = next),
+    ({ sessions }) => (sessions[0].hourly_rate = 5),
+    ({ sessions }) => (sessions[0].location = "מקום אחר"),
+    ({ sessions }) => sessions.push({ ...sessions[0] }),
+  ]) {
+    const setup = garage();
+    setup.card.read = async () => renewalPreview();
+    await setup.card.action("extend");
+    change(setup);
+    await assert.rejects(setup.card.action("payExtend"), /החניה השתנתה/);
+  }
+  const { card, states } = garage();
+  card.read = async () => {
+    states["select.cello_vehicle"].state = secondCar;
+    return renewalPreview();
+  };
+  await assert.rejects(card.action("extend"), /החניה השתנתה/);
+  assert.equal(card.html, undefined);
+});
+
+test("an expired or failed renewal cannot be retried with the same confirmation", async () => {
+  const { card, calls, inputs } = garage();
+  card.read = async () => renewalPreview();
+  card.notice = () => assert.fail("Unexpected success");
+  card.service = async (service) => {
+    calls.push(service);
+    throw Error("ההפעלה נכשלה");
+  };
+  await card.action("extend");
+  card.extension.expires_at = today;
+  await assert.rejects(card.action("payExtend"), /האישור פג/);
+  assert.deepEqual(calls, []);
+  await card.action("extend");
+  await assert.rejects(card.action("payExtend"), /ההפעלה נכשלה/);
+  assert.equal(inputs['[data-do="payExtend"]'].disabled, true);
+  await assert.rejects(card.action("payExtend"), /האישור פג/);
+  assert.deepEqual(calls, ["confirm_renewal"]);
+});
+
 test("stop approval cannot cross a vehicle change and a pending stop blocks selection", async () => {
   const { card, states } = garage();
   const pending = { vehicle: firstCar, session_id: 10, expires_at: "2030-02-07T17:01:00+02:00" };
   card.read = async (service, data) => {
+    if (service === "request_renewal") return renewalPreview();
     assert.equal(service, "request_stop");
     assert.equal(data.vehicle, firstCar);
     states["binary_sensor.cello_stop_pending"] = { state: "on", attributes: pending };

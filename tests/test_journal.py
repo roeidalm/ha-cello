@@ -382,11 +382,15 @@ async def test_auto_controls_and_human_decision_have_safe_labels(sim):
     await auto.enable(OWNER)
     auto.state.update(
         status="asking",
+        key=automatic._key(PARKED),
+        restart_max=180,
         nonce="private-reference",
         extends_at=(NOW + MINUTE).isoformat(),
         ends=PARKED.end.isoformat(),
     )
-    await auto.respond("yes", OWNER)
+    with pytest.raises(ServiceValidationError):
+        await auto.respond("yes", OWNER)
+    await auto.respond("restart", OWNER, "private-reference")
     await auto.respond("skip", OWNER)
     assert sim.codes == ["auto_skipped", "auto_approved", "auto_enabled", "auto_disabled"]
     await sim.drain()

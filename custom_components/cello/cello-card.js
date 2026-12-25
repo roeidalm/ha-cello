@@ -65,6 +65,8 @@ function nextRate(p) {
   return p.rates.find((r) => r.weekday === weekday)?.price ?? p.price;
 }
 const isoTime = (val) => (val?.includes("T") ? clock(val) : val?.slice(0, 5) || "—");
+const renewalTerms =
+  "30 דקות לפני סיום החניה נבקש באייפון המקושר אישור חד־פעמי. רק אם תאשרו באייפון, 5 דקות לפני הסיום נסגור את החניה לחיוב ונבקש להפעיל חניה חדשה בתשלום באותו אזור. אם לא תענו, נשלח תזכורת בלבד, ללא חיוב נוסף.";
 const detectionSwitch = "switch.cello_parking_detection";
 const sameZone = (choice, candidate) =>
   ok(choice?.city_id) &&
@@ -555,11 +557,19 @@ class CelloParkingCard extends HTMLElement {
         const warning =
           s.minutes_remaining <= +(this.attrs("binary_sensor.cello_expiring_soon").warning_minutes ?? 15);
         const location = place(s.location || s.zone);
-        const renewal = auto.plan_auto_extend ?? auto.enabled;
+        const renewal =
+          {
+            asking: "ממתינה לאישור",
+            approved: "הארכה אושרה",
+            reminded: auto.reminder_sent === false ? "ללא אישור" : "נשלחה תזכורת",
+            skipped: "ללא הארכה",
+            final: "סוף שעות התשלום",
+            blocked: "נדרשת בדיקה",
+          }[auto.status] || ((auto.plan_auto_extend ?? auto.enabled) ? "אישור באייפון" : "ידני בלבד");
         return btn(
           "chooseCar",
           `<span>${this.vehicleTitle(s.vehicle)}<small>${esc(location)}</small></span>
-          <span class="until${warning ? " soon" : ""}">עד ${clock(s.ends)}<small>${renewal ? "עם הארכה" : "ללא הארכה"}</small></span>`,
+          <span class="until${warning ? " soon" : ""}">עד ${clock(s.ends)}<small>${renewal}</small></span>`,
           chosen ? "check-circle" : "parking",
           "session",
           `${carId(s.vehicle)} aria-pressed="${chosen}"`,
@@ -611,7 +621,7 @@ class CelloParkingCard extends HTMLElement {
       const plans = this.plans.filter((p) => p.vehicle === vehicle);
       const description = [
         session && "חניה עד " + clock(session.ends),
-        (auto.plan_auto_extend ?? auto.enabled) && "הארכה אוטומטית",
+        (auto.plan_auto_extend ?? auto.enabled) && "בקשות הארכה באייפון",
         this.plansReady &&
           !this.listError &&
           plans.length &&
@@ -676,7 +686,7 @@ class CelloParkingCard extends HTMLElement {
       preferred: default_vehicle,
     };
     const mayDelete = car.removable && !active && !enabled && !auth_issue && !this.otherOwner(vehicle);
-    const reason = active ? "הרכב בחניה פעילה." : enabled ? "ההארכה האוטומטית פועלת לרכב." : car.reason;
+    const reason = active ? "הרכב בחניה פעילה." : enabled ? "בקשות הארכה באייפון מופעלות לרכב." : car.reason;
     const actions = btn("fleetBack", "חזרה") + btn("reviewSettings", "בדיקת השינויים", "check", "primary");
     this.show(
       "ניהול רכב",
@@ -684,7 +694,7 @@ class CelloParkingCard extends HTMLElement {
       <h3>בבית החכם</h3>
       <label class="line"><input name="preferred" type="checkbox" ${default_vehicle === vehicle ? "checked" : ""}>הרכב הקבוע שלי</label>
       ${field("phone", "משתמש וטלפון להתראות", phoneOptions, car.phone_id || "")}
-      ${active ? "<p>אפשר לשנות את השיוך בסיום החניה.</p>" : "<p>אם כבר נקבעו הארכה, זיהוי או תזמונים לרכב, יש לבחור את האייפון שמשמש אותם.</p>"}
+      ${active ? "<p>אפשר לשנות את השיוך בסיום החניה.</p>" : "<p>אם כבר הוגדרו בקשות הארכה, זיהוי או תזמונים לרכב, יש לבחור את האייפון שמשמש אותם.</p>"}
       ${!phones.length ? "<p>לא נמצא טלפון מחובר עם הרשאת התראות.</p>" : ""}
       <h3>בחשבון Cello</h3>
       ${mayDelete ? btn("deleteCar", "הסרה מהחשבון", "trash-can-outline", "flat danger", carId(vehicle)) : `<p>לא ניתן להסיר את הרכב כרגע. ${esc(reason)}</p>`}`,
@@ -783,7 +793,7 @@ class CelloParkingCard extends HTMLElement {
     } else if (!car) throw Error("הרכב לא נמצא בחשבון. יש לרענן את הרשימה.");
     if (remove) {
       if (!car.removable || this.parked(vehicle) || this.profile(vehicle).enabled)
-        throw Error("לא ניתן להסיר את הרכב כרגע. יש לבדוק את החניות ואת ההארכה האוטומטית.");
+        throw Error("לא ניתן להסיר את הרכב כרגע. יש לבדוק את החניות ואת הגדרות בקשות ההארכה.");
     } else {
       draft.nickname = data.nickname = this.sheet.querySelector("[name=nickname]").value.trim();
       if (data.nickname.length > 32) throw Error("הכינוי מוגבל ל־32 תווים.");
@@ -967,7 +977,7 @@ class CelloParkingCard extends HTMLElement {
       `<p>חניה בכחול־לבן · ${this.vehicleTitle(vehicle)}</p>
       <div class="row caps">${input("dailyCap", "ליום", daily)}${input("monthlyCap", "לחודש", monthly)}</div>
       <p>להסרת מגבלה הזינו 0 בשדה המתאים.</p>
-      <p class="explain">לפני הפעלה או הארכה דרך הבית החכם נבדק הצפי למלוא החיוב. אם הוא יחרוג מהמגבלה או שלא ניתן לחשב אותו, הפעולה תיחסם. זה חל גם על תזמונים והארכות אוטומטיות.</p>
+      <p class="explain">לפני הפעלה או הארכה דרך הבית החכם נבדק הצפי למלוא החיוב. אם הוא יחרוג מהמגבלה או שלא ניתן לחשב אותו, הפעולה תיחסם. זה חל גם על תזמונים והארכות שאושרו באייפון.</p>
       <p class="note">המגבלה אינה מסיימת חניה קיימת. פעולות ישירות ב־Cello אינן נחסמות. חיובים עשויים להתעדכן באיחור.</p>`,
       btn("reviewLimits", "בדיקת השינוי", "wallet-outline", "primary"),
     );
@@ -984,7 +994,7 @@ class CelloParkingCard extends HTMLElement {
       summaryRow("רכב", esc(vehicle)) +
         summaryRow("ליום", daily ? amount(daily) : "ללא מגבלה") +
         summaryRow("לחודש", monthly ? amount(monthly) : "ללא מגבלה") +
-        '<p class="notice">השינוי ייכנס לתוקף מיד ויחול גם על תזמונים קיימים והארכות אוטומטיות.</p>',
+        '<p class="notice">השינוי ייכנס לתוקף מיד ויחול גם על תזמונים קיימים והארכות שאושרו באייפון.</p>',
       btn("editLimits", "עריכה") + btn("saveLimits", "שמירת מגבלות", "", "primary"),
     );
   }
@@ -1169,11 +1179,14 @@ class CelloParkingCard extends HTMLElement {
     const info =
       {
         off: "כבויה",
-        monitoring: !a.prompt_at ? "ממתינה לחניה" : `התראה ב־${clock(a.prompt_at)}`,
-        approved: "ההארכה אושרה",
-        asking: "להאריך את החניה?",
+        monitoring: !a.prompt_at
+          ? "ממתינה לחניה"
+          : `${a.extends_at ? "בקשת אישור" : "התראה"} ב־${clock(a.prompt_at)}`,
+        asking: "ממתינה לאישור באייפון",
+        approved: "התקבל אישור חד־פעמי באייפון",
+        reminded: a.reminder_sent === false ? "תום הזמן לאישור באייפון" : "נשלחה תזכורת 5 דקות לפני הסיום",
         final: "סוף שעות התשלום מתקרב",
-        skipped: "הארכה זו דולגה",
+        skipped: "לא תתבצע הארכה",
         checking: "בדיקה מול Cello",
         blocked: "נדרשת בדיקה ב־Cello",
         offer: superseded ? "כבר קיים תזמון לרכב" : "הרכב עדיין חונה באותו מקום?",
@@ -1185,11 +1198,11 @@ class CelloParkingCard extends HTMLElement {
       "<i></i>",
       "",
       "toggle",
-      `role="switch" aria-label="הארכה אוטומטית לרכב ${esc(this.vehicle)}" aria-checked="${on}" ${carId(this.vehicle)} ${ok(this.vehicle) && !locked && ok(this.state("switch.cello_auto_extend")) ? "" : "disabled"}`,
+      `role="switch" aria-label="בקשות הארכה באייפון לרכב ${esc(this.vehicle)}" aria-checked="${on}" ${carId(this.vehicle)} ${ok(this.vehicle) && !locked && ok(this.state("switch.cello_auto_extend")) ? "" : "disabled"}`,
     );
     let out = heading(
       "autorenew",
-      "הארכה אוטומטית",
+      "הארכה באישור אישי",
       (ok(this.vehicle) ? this.vehicleTitle(this.vehicle) + " · " : "") +
         (a.plan_auto_extend === true ? "לחניה זו בלבד · " : "") +
         info,
@@ -1198,15 +1211,34 @@ class CelloParkingCard extends HTMLElement {
     if (locked) return out;
     if (state === "scheduled" || (state === "offer" && this.plansReady && !this.listError && !superseded)) {
       out += `<p class="note">${esc(place(a.location))} · ${when(a.tomorrow_at)} · ${amount(a.tomorrow_price)} לשעה</p><div class="actions">${state === "offer" ? btn("approveTomorrow", "תזמון ל" + (a.tomorrow_at ? relative(a.tomorrow_at) : "בוקר"), "calendar-check", "primary", carId(this.vehicle)) : ""}${btn("cancelTomorrow", state === "offer" ? "לא לתזמן" : "ביטול התזמון", "", "", carId(this.vehicle))}</div>`;
-    } else if (a.plan_auto_extend === false) out += '<p class="note">הארכה כבויה לחניה המתוזמנת הזאת.</p>';
+    } else if (a.plan_auto_extend === false)
+      out += '<p class="note">בקשות הארכה כבויות לחניה המתוזמנת הזאת.</p>';
+    else if (state === "reminded")
+      out += '<p class="note">לא התקבל אישור. החניה לא הוארכה ואין חיוב נוסף. אם הרכב עדיין חונה, לחצו על ״הארכה״ לאישור ידני.</p>';
+    else if (state === "skipped" && this.parked(this.vehicle))
+      out += '<p class="note">החניה תישאר בתוקף עד שעת הסיום המקורית.</p>';
     else if (on && close && !a.extends_at && ["monitoring", "final"].includes(state))
       out += `<p class="note">התשלום מסתיים ב־${clock(close)}. לא תתבצע הארכה נוספת היום.</p>`;
-    else if (on && a.extends_at)
-      out += `<p class="note">ללא תשובה תתבקש הארכה בתשלום ב־${clock(a.extends_at)}.</p>`;
-    else if (on && a.prompt_at && !close && state === "monitoring")
+    else if (on && ["monitoring", "asking", "approved"].includes(state) && a.extends_at) {
+      const timing = `ב־${clock(a.extends_at)} נסגור את החניה לחיוב ונבקש להפעיל חניה חדשה בתשלום באותו אזור`;
+      out += state === "approved"
+        ? `<p class="note">${timing}, אם החניה עדיין פעילה. האישור תקף לחניה זו בלבד.</p>`
+        : `<p class="note">רק באישור חד־פעמי באייפון, ${timing}. ללא תשובה תישלח תזכורת בלבד, ללא חיוב נוסף.</p>`;
+    } else if (on && a.prompt_at && !close && state === "monitoring")
       out += '<p class="notice">שעות התשלום עדיין בבדיקה.</p>';
-    if (a.can_skip ?? this.available("skip_extension"))
-      out += btn("skip", "דילוג על ההארכה הקרובה", "skip-next-outline", "flat", carId(this.vehicle));
+    else if (on && state === "monitoring")
+      out += '<p class="note">לכל הארכה נדרש אישור נפרד באייפון. ללא אישור לא תתבצע הארכה.</p>';
+    if (
+      ["monitoring", "asking", "approved", "checking"].includes(state) &&
+      (a.can_skip ?? this.available("skip_extension"))
+    )
+      out += btn(
+        "skip",
+        state === "approved" ? "ביטול ההארכה שאושרה" : "דילוג על ההארכה הקרובה",
+        "skip-next-outline",
+        "flat",
+        carId(this.vehicle),
+      );
     return out;
   }
   detectionPanel() {
@@ -1341,7 +1373,7 @@ class CelloParkingCard extends HTMLElement {
     if (!plans.length && this.auto.status === "scheduled" && this.auto.tomorrow_at)
       return (
         body +
-        `<p class="note">נקבעה הפעלה ל${momentLabel(this.auto.tomorrow_at)}. אפשר לנהל אותה בהארכה האוטומטית.</p>`
+        `<p class="note">נקבעה הפעלה ל${momentLabel(this.auto.tomorrow_at)}. אפשר לנהל אותה בכרטיס ההארכה.</p>`
       );
     if (!plans.length)
       return (
@@ -1355,7 +1387,7 @@ class CelloParkingCard extends HTMLElement {
           (p) => `<article>
       <strong>${when(p.next_at)}</strong><span>${esc(dayNames(p.weekdays))}</span>
       <p>${esc(place(p.location))} · ${this.vehicleTitle(p.vehicle)}</p>
-      <p>${amount(nextRate(p))} לשעה · ${p.auto_extend ? "עם הארכה אוטומטית" : "ללא הארכה"} · ${p.reminder_minutes ? `התראה ${p.reminder_minutes} דק׳ מראש` : "ללא תזכורת"}</p>
+      <p>${amount(nextRate(p))} לשעה · ${p.auto_extend ? "בקשת הארכה באייפון" : "הארכה ידנית בלבד"} · ${p.reminder_minutes ? `התראה ${p.reminder_minutes} דק׳ מראש` : "ללא תזכורת"}</p>
       <div class="inline">${btn("edit", "עריכה", "pencil-outline", "flat", `data-id="${esc(p.plan_id)}"`)}${btn("cancel", "ביטול תזמון", "calendar-remove-outline", "flat danger", `data-id="${esc(p.plan_id)}"`)}</div>
     </article>`,
         )
@@ -1680,7 +1712,7 @@ class CelloParkingCard extends HTMLElement {
       [0, 5, 10, 15, 30, 60].map((t) => [t, t ? t + " דקות לפני ההפעלה" : "ללא תזכורת"]),
       d.reminder_minutes,
     );
-    const auto = `<label class="line"><input type="checkbox" name="auto_extend" ${d.auto_extend ? "checked" : ""}>הארכה אוטומטית לחניה זו</label>`;
+    const auto = `<label class="line"><input type="checkbox" name="auto_extend" ${d.auto_extend ? "checked" : ""}>לבקש באייפון אישור לכל הארכה</label>`;
     const tariff = table ? `<details><summary>תעריפי האזור</summary>${table}</details>` : "";
     const savedScroll = this.dialog.open ? this.sheet.querySelector(".scroll")?.scrollTop : 0;
     this.show(
@@ -1862,10 +1894,11 @@ class CelloParkingCard extends HTMLElement {
       `<h3>${esc(p.location)}</h3>${summaryRow("רכב", esc(p.vehicle))}
       ${summaryRow("הפעלה קרובה", when(p.next_at))}${summaryRow("חזרה", dayNames(p.weekdays))}
       ${summaryRow("התראה", p.reminder_minutes ? p.reminder_minutes + " דקות מראש" : "ללא תזכורת")}
-      ${summaryRow("הארכה אוטומטית", p.auto_extend ? "כן, בתשלום" : "לא")}
+      ${summaryRow("בקשות הארכה באייפון", p.auto_extend ? "כן" : "לא")}
       <h3>תעריף ייחוס ושעת סיום התשלום</h3>${rates}
       ${overlap ? '<p class="notice">המועד חופף לחניה הפעילה. אם עדיין תהיה חניה לרכב, ההפעלה תידלג.</p>' : ""}
-      <p class="explain">${p.weekdays.length ? "ההפעלה תחזור בכל שבוע עד לביטול. חגים וערבי חג יידלגו. " : ""}החיוב בפועל נקבע ב־Cello לפי הזכאות. ${p.auto_extend ? "ללא תגובה תתבקש הארכה נוספת בתשלום. " : ""}אם הרכב זז, יש לבטל לפני המועד.</p>`,
+      <p class="explain">${p.weekdays.length ? "ההפעלה תחזור בכל שבוע עד לביטול. חגים וערבי חג יידלגו. " : ""}החיוב בפועל נקבע ב־Cello לפי הזכאות. אם הרכב זז, יש לבטל לפני המועד.</p>
+      ${p.auto_extend ? `<p class="explain">${renewalTerms}</p>` : ""}`,
       "save",
       p.weekdays.length ? "אישור תזמון שבועי בתשלום" : "אישור תזמון בתשלום",
       "primary",
@@ -1886,6 +1919,77 @@ class CelloParkingCard extends HTMLElement {
       summaryRow("רכב", esc(this.vehicle)) +
       summaryRow("מקום", esc(this.sensor("active_location"))) +
       summaryRow("בתוקף עד", clock(this.sensor("parking_ends")))
+    );
+  }
+  renewalSession() {
+    if (
+      !this.selectedReady ||
+      !this.active ||
+      !this.session ||
+      this.pendingAction ||
+      this.otherOwner(this.vehicle)
+    )
+      return null;
+    const rows = this.sessions.filter((s) => s.vehicle === this.vehicle);
+    const end = Date.parse(this.sensor("parking_ends"));
+    if (
+      rows.length !== 1 ||
+      rows[0].session_id !== this.session ||
+      !ok(rows[0].location) ||
+      Date.parse(rows[0].ends) !== end ||
+      end <= Date.now()
+    )
+      return null;
+    return rows[0];
+  }
+  checkRenewal(review) {
+    const current = this.renewalSession();
+    if (
+      !review ||
+      !current ||
+      current.session_id !== review.session_id ||
+      current.vehicle !== review.vehicle ||
+      current.location !== review.location ||
+      Date.parse(current.ends) !== Date.parse(review.ends) ||
+      (ok(current.hourly_rate) && current.hourly_rate !== review.price) ||
+      (ok(current.paid_until) && Date.parse(current.paid_until) !== Date.parse(review.closes_at)) ||
+      !(Date.parse(review.expires_at) > Date.now())
+    )
+      throw Error("החניה השתנתה או שהאישור פג. יש לבדוק את ההארכה מחדש.");
+  }
+  async previewRenewal() {
+    this.extension = null;
+    const session = this.renewalSession();
+    if (!session) throw Error("יש לבחור חניה פעילה ולבדוק את פרטיה.");
+    const { vehicle, session_id, ends, location } = session;
+    const review = await this.read("request_renewal", { vehicle, session_id, confirm: true });
+    if (
+      review?.pending !== true ||
+      review.vehicle !== vehicle ||
+      review.session_id !== session_id ||
+      typeof review.renewal_id !== "string" ||
+      !review.renewal_id.trim() ||
+      Date.parse(review.ends) !== Date.parse(ends) ||
+      !(Date.parse(review.closes_at) > Date.parse(ends)) ||
+      !Number.isFinite(review.price) ||
+      review.price <= 0 ||
+      !Number.isInteger(review.max_minutes) ||
+      review.max_minutes <= 0
+    )
+      throw Error("לא ניתן לאמת את תנאי ההארכה. החניה לא שונתה.");
+    const approved = { ...review, location };
+    this.checkRenewal(approved);
+    this.extension = approved;
+    return this.confirm(
+      "הארכה חד־פעמית",
+      summaryRow("רכב", esc(vehicle)) +
+        summaryRow("מקום", esc(location)) +
+        summaryRow("בתוקף עד", clock(ends)) +
+        summaryRow("תעריף לשעה", amount(review.price)) +
+        summaryRow("משך מרבי", `${review.max_minutes} דקות, עד ${clock(review.closes_at)} לכל המאוחר`) +
+        '<p class="notice">החניה הנוכחית תיסגר לחיוב. לאחר אימות הסיום נבקש להפעיל חניה חדשה בתשלום באותו אזור ובאותו תעריף. ייתכן פער ללא כיסוי. אם ההפעלה תיכשל, הרכב יישאר ללא חניה פעילה.</p>',
+      "payExtend",
+      "אישור סיום והפעלה מחדש",
     );
   }
   async respondToRenewal(vehicle, action) {
@@ -2179,27 +2283,19 @@ class CelloParkingCard extends HTMLElement {
         break;
       }
       case "extend":
-        if (!this.selectedReady || !this.active || !this.session) throw Error("יש לבחור חניה פעילה.");
-        this.extendUntil = this.sensor("parking_ends");
-        this.extension = { session_id: this.session, vehicle: this.vehicle };
-        return this.confirm(
-          "הארכת חניה",
-          this.currentDetails() + '<p class="explain">הארכה כרוכה בתשלום לפי תעריף האזור.</p>',
-          "payExtend",
-          "הארכה בתשלום",
-        );
-      case "payExtend":
-        if (
-          !this.selectedReady ||
-          !this.active ||
-          !this.session ||
-          this.extension?.session_id !== this.session ||
-          this.extension.vehicle !== this.vehicle ||
-          this.extendUntil !== this.sensor("parking_ends")
-        )
-          throw Error("החניה השתנתה. יש לבדוק את שעת הסיום מחדש.");
-        await this.service("extend_parking", { ...this.extension, confirm: true });
-        break;
+        return this.previewRenewal();
+      case "payExtend": {
+        const review = this.extension;
+        this.extension = null;
+        const button = this.sheet.querySelector('[data-do="payExtend"]');
+        if (button) button.disabled = true;
+        this.checkRenewal(review);
+        const { vehicle, session_id, renewal_id } = review;
+        await this.service("confirm_renewal", { vehicle, session_id, renewal_id, confirm: true });
+        this.dialog.close();
+        this.notice("החניה הוארכה");
+        return;
+      }
       case "stop": {
         if (!this.selectedReady || !this.active || !this.session) throw Error("יש לבחור חניה פעילה.");
         const data = { vehicle: this.vehicle, session_id: this.session, confirm: true };
@@ -2256,18 +2352,19 @@ class CelloParkingCard extends HTMLElement {
         this.renewalReview = { vehicle: id, enabled: !this.autoOn, status: this.auto.status };
         if (this.autoOn)
           return this.confirm(
-            "כיבוי הארכה אוטומטית",
+            "כיבוי בקשות הארכה",
             summaryRow("רכב", this.vehicleTitle(id)) +
               "כיבוי המתג יבטל גם הפעלת בוקר שאושרה לרכב הזה דרך התראת סוף היום. תזמונים נפרדים יישארו בתוקף.",
             "disable",
             "כיבוי",
           );
         return this.confirm(
-          "הארכה אוטומטית",
+          "בקשות הארכה באייפון",
           summaryRow("רכב", this.vehicleTitle(id)) +
-            "תישלח שאלה 30 דקות לפני הסיום. ללא תשובה תתבקש הארכה בתשלום 5 דקות לפני הסיום. ההגדרה תישמר גם לחניות הבאות של הרכב הזה.",
+            renewalTerms +
+            " ההגדרה תישמר גם לחניות הבאות של הרכב הזה. כל הארכה תצריך אישור חדש.",
           "enable",
-          "אישור הארכות בתשלום",
+          "הפעלת בקשות אישור",
         );
       case "enable":
       case "disable": {

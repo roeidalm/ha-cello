@@ -179,7 +179,7 @@ class Fleet:
         if any(plan.get("vehicle") == vehicle for plan in c.planner._plans.values()):
             return "יש לבטל קודם את התזמונים של הרכב."
         if c.auto.for_vehicle(vehicle).enabled:
-            return "יש לכבות קודם את ההארכה האוטומטית ולבדוק הפעלה למחר."
+            return "יש לכבות קודם את תזכורות ההארכה ולבדוק הפעלה למחר."
         if c.simulation.profile.get("vehicle") == vehicle:
             return "יש לכבות קודם את זיהוי החניה של הרכב."
         if c.has_offer(vehicle):

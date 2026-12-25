@@ -34,6 +34,7 @@ from .fleet_auto import FleetAuto
 from .history import DailyStats
 from .hours import window
 from .journal import EXTENSION_REASONS, Journal
+from .manual_renewal import ManualRenewal
 from .planner import Planner
 from .preferences import Preferences, SpendingBlocked
 from .simulation import ParkingSimulation
@@ -120,6 +121,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self.client = client
         self.stats = DailyStats()
         self.fleet = Fleet(self)
+        self.renewal = ManualRenewal(self)
         self.auto = FleetAuto(self)
         self.planner = Planner(self)
         self.simulation = ParkingSimulation(self)
@@ -179,6 +181,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
 
     @callback
     def dismiss(self) -> None:
+        self.renewal.pending = None
         self._clear_stop()
         for vehicle in tuple(self._offers):
             self._clear_offer(vehicle)
@@ -303,6 +306,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             previous = self.vehicle, self.city_id, self.zone_id
             if kind == "vehicle" and value in self.vehicle_choices:
                 if value != self.vehicle:
+                    self.renewal.pending = None
                     self._clear_stop()
                 self.vehicle = str(value)
                 if self.selected and not self._destination_chosen:
@@ -364,6 +368,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             raise ServiceValidationError("Selected parking no longer matches the request")
         if sum(row.vehicle == p.vehicle for row in self.data) != 1:
             raise ServiceValidationError("Ambiguous parking session")
+        self.renewal.pending = None
         self._clear_offer(p.vehicle)
         self._clear_stop()
         expires = datetime.now(UTC) + timedelta(seconds=STOP_WINDOW)
@@ -519,6 +524,8 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             raise ServiceValidationError("A parking action is already in progress")
         actor = approval.user_id if approval else user_id
         self.fleet.authorize(vehicle, actor)
+        if self.renewal.pending and self.renewal.pending.parking.vehicle == vehicle:
+            self.renewal.pending = None
         self._changing.add(vehicle)
         try:
             async with self._lock:
@@ -589,6 +596,8 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         }
         if issue:
             self.last_result["detail"] = issue.parking_reason
+            if issue.event in ("extension_stop_unknown", "extension_restart_unknown"):
+                self.last_result["renewal_issue"] = issue.event
         if status == "confirmation_required":
             self._offer_results[vehicle] = self.last_result
         self.async_update_listeners()
@@ -734,7 +743,18 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         return result
 
     async def _send_and_verify(
-        self, action, vehicle, city, zone, before, code, user_id, expected, *, recheck=False
+        self,
+        action,
+        vehicle,
+        city,
+        zone,
+        before,
+        code,
+        user_id,
+        expected,
+        *,
+        recheck=False,
+        replacement: Parking | None = None,
     ) -> dict:
         def keys(rows):
             return sorted(_identity(p) for p in rows if p.vehicle == vehicle)
@@ -829,6 +849,20 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                         and current[0].start == before.start
                         and current[0].end > before.end
                     )
+                )
+            )
+        if verified and replacement is not None:
+            new = current[0]
+            verified = (
+                new.id != replacement.id
+                and new.start > replacement.start
+                and new.end > replacement.end
+                and not any(p.id == replacement.id for p in after + app)
+                and all(
+                    p.tariff_id == replacement.tariff_id
+                    and p.start - timedelta(seconds=15) <= p.server_time < p.end
+                    for p in after + app
+                    if p.vehicle == vehicle
                 )
             )
         if not verified:

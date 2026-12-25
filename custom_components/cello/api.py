@@ -324,6 +324,34 @@ class CelloClient:
             row["days"] = days_label(row.get("DaysOfWeek"))
         return schedules
 
+    async def extension_info(self, parking: Parking) -> dict:
+        """Read renewal eligibility at the session's original end, without changing it."""
+        if parking.end.utcoffset() is None:
+            raise CelloError("Missing parking end time zone")
+        doc = await self._request(
+            "ParkingSession/GetParkingInfo",
+            body={
+                "CarNumber": parking.vehicle,
+                "CityID": parking.city_id,
+                "ZoneID": parking.zone_id,
+                "CheckTime": parking.end.astimezone(ISRAEL).strftime("%d-%m-%Y %H:%M:%S"),
+            },
+            fresh=True,
+        )
+        kind = doc.get("ExtentionType")  # Server spelling. 0 is single, 1 also offers all-day.
+        minutes = doc.get("MaxTime")
+        closing = doc.get("EndOfDay")
+        if (
+            type(kind) is not int
+            or not -3 <= kind <= 1
+            or type(minutes) is not int
+            or minutes <= 0
+            or not isinstance(closing, str)
+            or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", closing)
+        ):
+            raise CelloError("Invalid Cello extension information")
+        return {"type": kind, "max_minutes": minutes, "end_of_day": closing}
+
     async def change(
         self,
         action: str,

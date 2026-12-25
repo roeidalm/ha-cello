@@ -26,6 +26,8 @@ _LOGGER = logging.getLogger(__name__)
 LIMIT = 100
 STALE = timedelta(seconds=2 * POLL_SECONDS + 30)
 EXTENSION_REASONS = {
+    "stop_unknown": "סיום החניה לא אומת. לא נשלחה בקשה להפעלה מחדש. יש לבדוק מיד ב־Cello.",
+    "restart_unknown": "החניה הקודמת הסתיימה. לא אומתה הארכה. יש לבדוק מיד את מצב החניה ב־Cello.",
     "http": "לא התקבל מענה תקין משרת ההארכות של Cello.",
     "provider": "Cello החזירה שגיאה בבקשת ההארכה.",
     "park": "Cello החזירה קוד חניה שאינו מאשר הארכה.",
@@ -54,8 +56,9 @@ EVENTS = {
     "offer_cancelled": ("info", "ההצעה של Cello נדחתה"),
     "offer_expired": ("warning", "תוקף ההצעה של Cello פג"),
     "offer_approved": ("info", "ההצעה של Cello אושרה"),
-    "auto_enabled": ("ok", "הארכה אוטומטית הופעלה"),
-    "auto_disabled": ("info", "הארכה אוטומטית כובתה"),
+    "auto_enabled": ("ok", "תזכורות הארכה הופעלו"),
+    "auto_disabled": ("info", "תזכורות הארכה כובו"),
+    "auto_reminder": ("info", "נשלחה תזכורת בלבד. לא התקבל אישור להארכה"),
     "auto_asking": ("info", "נשלחה שאלת הארכה"),
     "auto_approved": ("ok", "התקבל אישור להארכה במועד שנקבע"),
     "auto_default": ("info", "לא התקבלה תשובה להארכה. החלה בדיקה לפני ביצוע"),
@@ -320,7 +323,7 @@ class Journal:
         message = (
             "נתוני החניה התקבלו שוב. יש לבדוק את מצב החניה בלוח."
             if restored
-            else "לא ניתן לאמת את מצב החניה. הארכה אוטומטית עלולה להיכשל. בדקו את החניה בהקדם."
+            else "לא ניתן לאמת את מצב החניה. תזכורת או הארכה שאושרה עלולה להיכשל. בדקו את החניה בהקדם."
         )
         if not restored and self.auth_issue:
             title = "Cello · נדרשת כניסה מחדש"

@@ -45,7 +45,16 @@ def _decode(saved: dict) -> dict[str, dict]:
         if not all(isinstance(v, str) and v.strip() for v in (car, p["owner"], p["phone"])):
             raise ValueError
         status = p["status"]
-        if status not in (*NEXT, *PENDING, "monitoring", "final", "checking", "skipped", "blocked"):
+        if status not in (
+            *NEXT,
+            *PENDING,
+            "monitoring",
+            "final",
+            "checking",
+            "skipped",
+            "blocked",
+            "reminded",
+        ):
             raise ValueError
         for field, size in (("key", 7), ("plan_key", 5)):
             if field in p:
