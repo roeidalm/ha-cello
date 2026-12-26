@@ -2,6 +2,7 @@
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -60,6 +61,7 @@ class Simulation:
         patch.setattr(planner, "_now", lambda: self.now)
         patch.setattr(automatic, "async_track_point_in_utc_time", Mock())
         patch.setattr(automatic, "_now", lambda: self.now)
+        patch.setattr(coordinator, "_now", lambda: self.now)
         self.client = Mock(spec=CelloClient)
         self.client.vehicles.return_value = [CAR]
         self.client.locations.return_value = {7: ("עיר", {5: "מרכז"})}
@@ -96,8 +98,17 @@ class Simulation:
         assert (action, vehicle, city, zone, parking, code) == ("start_parking", CAR, 7, 5, None, None)
         assert any(p.get("claimed") for p in self.saved.values())
         self.writes.append(self.now)
-        self.client.active.return_value = [SESSION]
-        self.client.app_active.return_value = [SESSION]
+        rate = FRIDAY if self.now.weekday() == 4 else WEEK
+        row = replace(
+            SESSION,
+            start=self.now,
+            end=self.now + timedelta(hours=2),
+            server_time=self.now,
+            amount=rate["HourPrice"] * 2,
+            tariff_id=rate["ID"],
+        )
+        self.client.active.return_value = [row]
+        self.client.app_active.return_value = [row]
 
     async def boot(self):
         self.c.planner.close()
@@ -335,6 +346,35 @@ async def test_uncertain_result_no_retry_after_reboot(sim):
     assert event.args[1]["notification_source"] == "plan"
     await sim.boot()
     await sim.run(START)
+    sim.client.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mismatch", ["wrong_id", "app_only", "price_after_start"])
+async def test_planned_start_never_reports_success_or_retries_after_tariff_mismatch(sim, mismatch):
+    await sim.schedule(reminder_minutes=0, auto_extend=True)
+
+    async def start(*args):
+        await sim.change(*args)
+        if mismatch == "price_after_start":
+            sim.client.tariffs.return_value = [{**WEEK, "HourPrice": 9}, FRIDAY]
+        else:
+            wrong = replace(sim.client.active.return_value[0], tariff_id=FRIDAY["ID"])
+            sim.client.app_active.return_value = [wrong]
+            if mismatch == "wrong_id":
+                sim.client.active.return_value = [wrong]
+
+    sim.client.change.side_effect = start
+    await sim.run(START)
+    assert sim.writes == [START] and not sim.saved
+    assert sim.c.last_result["status"] == "unverified"
+    assert not sim.c.auto.enabled
+    assert sim.c.journal._rows[0][1] == "plan_check"
+    sim.send.assert_awaited_once()
+    assert "נדרשת בדיקה" in sim.send.await_args.args[2]["title"]
+    [event] = [c for c in sim.c.hass.bus.async_fire.call_args_list if c.args[0] == "cello_parking_result"]
+    assert event.args[1]["status"] == "unverified" and event.args[1]["notification_source"] == "plan"
+    await sim.boot()
+    await sim.run(START + timedelta(seconds=30))
     sim.client.change.assert_awaited_once()
 
 

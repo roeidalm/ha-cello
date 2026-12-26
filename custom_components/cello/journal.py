@@ -25,7 +25,10 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 LIMIT = 100
 STALE = timedelta(seconds=2 * POLL_SECONDS + 30)
+TARIFF_WARNING = "התעריף בפועל לא אומת. ייתכן שהחניה פעילה. יש לבדוק ב־Cello לפני פעולה נוספת."
 EXTENSION_REASONS = {
+    "tariff": TARIFF_WARNING,
+    "restart_tariff": "החניה הקודמת הסתיימה. " + TARIFF_WARNING,
     "stop_unknown": "סיום החניה לא אומת. לא נשלחה בקשה להפעלה מחדש. יש לבדוק מיד ב־Cello.",
     "restart_unknown": "החניה הקודמת הסתיימה. לא אומתה הארכה. יש לבדוק מיד את מצב החניה ב־Cello.",
     "http": "לא התקבל מענה תקין משרת ההארכות של Cello.",
@@ -43,6 +46,7 @@ EXTENSION_REASONS = {
 }
 # Strict allowlist. Never persist an exception message, service arguments or identifiers.
 EVENTS = {
+    "start_tariff_unverified": ("error", TARIFF_WARNING),
     "vehicle_add": ("ok", "הוספת רכב אומתה ב־Cello"),
     "vehicle_rename": ("ok", "שינוי כינוי אומת ב־Cello"),
     "vehicle_delete": ("ok", "הסרת רכב אומתה ב־Cello"),

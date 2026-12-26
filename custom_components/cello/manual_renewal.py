@@ -220,7 +220,7 @@ class ManualRenewal:
             c._changing.discard(car)
 
     async def _execute(self, approval: Approval, source: str | None) -> dict:
-        from .coordinator import ExtensionNotVerified
+        from .coordinator import ExtensionNotVerified, TariffNotVerified
 
         c, old, terms = self.c, approval.parking, approval.terms
         car, city, zone = old.vehicle, old.city_id, old.zone_id
@@ -237,10 +237,18 @@ class ManualRenewal:
             c.fleet.authorize(car, approval.user)
             c._cooldown[car] = monotonic() + 60
             result = await c._send_and_verify(
-                "start_parking", car, city, zone, None, None, None, None, replacement=old
+                "start_parking",
+                car,
+                city,
+                zone,
+                None,
+                None,
+                None,
+                (terms.closes, terms.price, old.tariff_id),
+                replacement=old,
             )
         except (Exception, asyncio.CancelledError) as exc:
-            issue = ExtensionNotVerified(stage)
+            issue = ExtensionNotVerified("restart_tariff" if isinstance(exc, TariffNotVerified) else stage)
             await c._finish_action("extend_parking", car, "unverified", source, approval.user, issue)
             if isinstance(exc, (asyncio.CancelledError, AuthError)):
                 raise

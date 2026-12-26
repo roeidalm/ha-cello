@@ -623,7 +623,15 @@ class Planner:
 
         if not permitted(None):
             return "plan_blocked", "תנאי ההפעלה השתנו. יש לבדוק את החניה."
-        params = {"vehicle": p["vehicle"], "city_id": city, "zone_id": zone, "confirm": True}
+        params = {
+            "vehicle": p["vehicle"],
+            "city_id": city,
+            "zone_id": zone,
+            "confirm": True,
+            "expected_tariff": q.tariff_id,
+            "expected_price": q.price,
+            "expected_close": q.closes.isoformat(),
+        }
         result = await auto.start_planned(owner, phone, params, p["auto_extend"], before_send)
         if not result.get("verified") or not result.get("app_verified"):
             return "plan_check", "ההפעלה לא אומתה. בדקו את מצב החניה ב־Cello."

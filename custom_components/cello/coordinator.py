@@ -32,8 +32,8 @@ from .const import DEFAULT_WARNING, DOMAIN, POLL_SECONDS
 from .fleet import Fleet
 from .fleet_auto import FleetAuto
 from .history import DailyStats
-from .hours import window
-from .journal import EXTENSION_REASONS, Journal
+from .hours import rate_for_day, window
+from .journal import EXTENSION_REASONS, TARIFF_WARNING, Journal
 from .manual_renewal import ManualRenewal
 from .planner import Planner
 from .preferences import Preferences, SpendingBlocked
@@ -47,6 +47,20 @@ type StartTerms = tuple[datetime, float, int]
 STOP_WINDOW = 60
 OFFER_WINDOW = 90
 STALE_START = "שעות התשלום או התעריף השתנו או לא אומתו. יש לבדוק שוב את פרטי החניה לפני ההפעלה."
+
+
+def _now() -> datetime:
+    return datetime.now(ISRAEL)
+
+
+class TariffNotVerified(HomeAssistantError):
+    """An active session may exist despite a missing or conflicting rate."""
+
+    event = "start_tariff_unverified"
+    parking_reason = TARIFF_WARNING
+
+    def __init__(self) -> None:
+        super().__init__(TARIFF_WARNING)
 
 
 class ExtensionNotVerified(HomeAssistantError):
@@ -583,7 +597,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         vehicle: str,
         status: str,
         source: str | None = None,
-        issue: ExtensionNotVerified | None = None,
+        issue: ExtensionNotVerified | TariffNotVerified | None = None,
     ) -> None:
         if issue:
             self.journal.record(issue.event)
@@ -596,7 +610,11 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         }
         if issue:
             self.last_result["detail"] = issue.parking_reason
-            if issue.event in ("extension_stop_unknown", "extension_restart_unknown"):
+            if issue.event in (
+                "extension_stop_unknown",
+                "extension_restart_unknown",
+                "extension_restart_tariff",
+            ):
                 self.last_result["renewal_issue"] = issue.event
         if status == "confirmation_required":
             self._offer_results[vehicle] = self.last_result
@@ -618,7 +636,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         status: str,
         source: str | None,
         user: str | None,
-        issue: ExtensionNotVerified | None = None,
+        issue: ExtensionNotVerified | TariffNotVerified | None = None,
     ) -> None:
         """A phone decision has its own controller. Dashboard renewals use the same sender here."""
         if action != "extend_parking" or source:
@@ -707,7 +725,12 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 if expected is not None and expected != approved:
                     raise ServiceValidationError(STALE_START)
                 expected = approved
-        if expected is not None:
+        # The scheduler already checked the dated quote, including the vehicle's own
+        # category. Replacing it with a general visitor quote can change the tariff.
+        if guard is not None and action == "start_parking" and notification_source in ("plan", "renewal"):
+            if expected is None:
+                raise ServiceValidationError(STALE_START)
+        elif expected is not None:
             await self._check_start_terms(city, zone, expected)
 
         # Cancellation and expiry remain effective while the tariff request is in flight.
@@ -752,7 +775,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             self._result(action, vehicle, "confirmation_required")
             raise
         except (CelloError, HomeAssistantError, asyncio.CancelledError) as exc:
-            issue = exc if isinstance(exc, ExtensionNotVerified) else None
+            issue = exc if isinstance(exc, (ExtensionNotVerified, TariffNotVerified)) else None
             await self._finish_action(action, vehicle, "unverified", notification_source, user_id, issue)
             raise
         await self._finish_action(action, vehicle, "verified", notification_source, user_id)
@@ -760,6 +783,27 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         await self.stats.update(self.client, self.data, self.city_id, self.zone_id, self.schedules)
         self.async_update_listeners()
         return result
+
+    async def _verify_tariff(self, p: Parking, expected: StartTerms) -> None:
+        """Read back the hourly tariff, never equating the reserved total with an hourly price."""
+        closes, price, tariff_id = expected
+        if p.tariff_id != tariff_id:
+            raise TariffNotVerified
+        try:
+            rows = await self.client.tariffs(p.city_id, p.zone_id)
+        except AuthError:
+            raise
+        except (CelloError, OSError, TimeoutError) as exc:
+            raise TariffNotVerified from exc
+        rate = rate_for_day(p.start.astimezone(ISRAEL).date(), p.city_id, p.zone_id, tariff_id, rows)
+        if (
+            not rate
+            or rate.price != price
+            or rate.closes != closes
+            or not rate.opens <= p.start < rate.closes
+            or p.end > closes + timedelta(seconds=59)
+        ):
+            raise TariffNotVerified
 
     async def _send_and_verify(
         self,
@@ -778,6 +822,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         def keys(rows):
             return sorted(_identity(p) for p in rows if p.vehicle == vehicle)
 
+        sent_at = _now()
         error = None
         reply = None
         try:
@@ -787,6 +832,18 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         after, app = await asyncio.gather(
             self.client.active(), self.client.app_active(), return_exceptions=True
         )
+        if action == "start_parking" and isinstance(after, list) and isinstance(app, list):
+            # Cello can timestamp a new permit a few seconds ahead of one read model.
+            # Wait for actual validity and repeat only the reads, never the paid request.
+            delay = max(
+                ((p.start - p.server_time).total_seconds() for p in after + app if p.vehicle == vehicle),
+                default=0,
+            )
+            if 0 < delay <= 15:
+                await asyncio.sleep(delay)
+                after, app = await asyncio.gather(
+                    self.client.active(), self.client.app_active(), return_exceptions=True
+                )
         if (
             recheck
             and action == "extend_parking"
@@ -877,11 +934,32 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
                 and new.start > replacement.start
                 and new.end > replacement.end
                 and not any(p.id == replacement.id for p in after + app)
+            )
+        if verified and current:
+            p = current[0]
+            other = next(r for r in app if r.vehicle == vehicle)
+            if (
+                p.tariff_id is None
+                or p.tariff_id != other.tariff_id
+                or (before and before.tariff_id != p.tariff_id)
+                or (replacement is not None and p.tariff_id != replacement.tariff_id)
+            ):
+                if action == "extend_parking":
+                    raise ExtensionNotVerified("tariff")
+                raise TariffNotVerified
+            if expected is not None:
+                await self._verify_tariff(p, expected)
+            now = _now()
+            verified = (
+                (
+                    action != "start_parking"
+                    or sent_at - timedelta(seconds=90) <= p.start <= now + timedelta(seconds=15)
+                )
+                and now < p.end
                 and all(
-                    p.tariff_id == replacement.tariff_id
-                    and p.start - timedelta(seconds=15) <= p.server_time < p.end
-                    for p in after + app
-                    if p.vehicle == vehicle
+                    row.start <= row.server_time < row.end
+                    and abs((now - row.server_time).total_seconds()) <= 90
+                    for row in (p, other)
                 )
             )
         if not verified:

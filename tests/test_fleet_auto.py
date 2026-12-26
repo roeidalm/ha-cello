@@ -63,6 +63,7 @@ class Simulation:
             patch.setattr(module, "_now", lambda: self.now)
             patch.setattr(module, "async_track_point_in_utc_time", Mock())
         patch.setattr(automatic.AutoParking, "_calendar", AsyncMock(return_value=frozenset()))
+        patch.setattr(coordinator, "_now", lambda: self.now)
         patch.setattr(coordinator, "async_call_later", Mock())
         patch.setattr(fleet_auto, "Store", Mock(return_value=self.store))
         patch.setattr(fleet_auto, "async_at_started", Mock())
@@ -313,6 +314,59 @@ async def test_morning_consent_and_plans_only_conflict_on_their_own_vehicle(sim)
     assert {c.args[1] for c in sim.api.change.await_args_list} == {A, B}
     assert sim.api.change.await_count == 2 and not sim.c.planner._plans
     assert sim.a.status == "skipped" and sim.b.status == "monitoring"
+
+
+@pytest.mark.parametrize("result", ["quoted", "resident", "old_friday_rate", "price_after_start"])
+async def test_weekend_start_verifies_the_approved_sunday_rate_without_replay(sim, result):
+    friday_end = MORNING.replace(hour=15, minute=30)
+    sunday = MORNING.replace(hour=7, minute=30) + timedelta(days=2)
+    friday = replace(
+        SESSIONS[0], start=friday_end - timedelta(hours=3), end=friday_end, tariff_id=FRIDAY["ID"]
+    )
+    if result == "resident":
+        rates = [{**row, "CategoryTypeName": "תושב"} for row in (WEEK, FRIDAY)]
+        rates.append({**WEEK, "CategoryTypeName": "אורח", "CategoryTypeID": 5, "ID": 32, "HourPrice": 9})
+        sim.api.tariffs.return_value = sim.c.stats.rates.return_value = rates
+    await sim.a.enable(OWNER)
+    await sim.drain()
+    await sim.at(friday_end - timedelta(minutes=30), [friday])
+    await sim.at(friday_end)
+    assert sim.a.status == "offer"
+    assert sim.a.state["tomorrow_id"] == WEEK["ID"] and sim.a.state["tomorrow_price"] == WEEK["HourPrice"]
+    await sim.press(sim.a, "tomorrow")
+    await sim.boot()
+    await sim.at(sunday - timedelta(days=1))
+    sim.api.change.assert_not_awaited()
+    sim.send.reset_mock()
+
+    async def start(action, car, city, zone, before, code):
+        assert (action, car, city, zone, before, code) == ("start_parking", A, 7, 5, None, None)
+        assert sim.saved["profiles"][A]["status"] == "checking"
+        if result == "price_after_start":
+            sim.api.tariffs.return_value = [{**WEEK, "HourPrice": 8}, FRIDAY]
+        row = replace(
+            SESSIONS[0],
+            id=481,
+            start=sunday,
+            end=sunday + timedelta(hours=3),
+            server_time=sunday,
+            tariff_id=FRIDAY["ID"] if result == "old_friday_rate" else WEEK["ID"],
+        )
+        sim.sessions([row])
+
+    sim.api.change.side_effect = start
+    await sim.at(sunday)
+    success = result in ("quoted", "resident")
+    [event] = [
+        c.args[1] for c in sim.c.hass.bus.async_fire.call_args_list if c.args[0] == "cello_parking_result"
+    ]
+    assert event["action"] == "start_parking" and event["notification_source"] == "renewal"
+    assert event["status"] == ("verified" if success else "unverified")
+    sim.send.assert_awaited_once()
+    assert ("החניה הופעלה" in sim.send.await_args.args[2]["title"]) is success
+    await sim.boot()
+    await sim.at(sunday + timedelta(seconds=30), sim.api.active.return_value)
+    sim.api.change.assert_awaited_once()
 
 
 async def test_two_one_use_plan_overrides_expire_separately(sim):

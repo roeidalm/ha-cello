@@ -161,6 +161,20 @@ def opening_after_close(
     return _rate(following, rows, excluded_dates)
 
 
+def rate_for_day(
+    day: date,
+    city: int,
+    zone: int,
+    tariff_id: int | None,
+    schedules: list[dict],
+    *,
+    excluded_dates: Collection[date] = (),
+) -> _Rate | None:
+    """Resolve the exact tariff for a vehicle, never substituting a different weekday or category."""
+    rate = _rate(day, _category(city, zone, tariff_id, schedules), excluded_dates)
+    return rate if rate and rate.tariff_id == tariff_id else None
+
+
 def valid_start(
     now: datetime,
     city: int,
@@ -176,10 +190,9 @@ def valid_start(
     if now.tzinfo is None or not _positive(price):
         return False
     local = now.astimezone(ISRAEL)
-    today = _rate(local.date(), _category(city, zone, tariff_id, schedules), excluded_dates)
+    today = rate_for_day(local.date(), city, zone, tariff_id, schedules, excluded_dates=excluded_dates)
     return bool(
         today
-        and today.tariff_id == tariff_id
         and today.price == price
         and (expected_opening is None or today.opens == expected_opening)
         and today.opens <= local < min(today.closes, today.opens + timedelta(minutes=3))

@@ -33,6 +33,7 @@ def mobile(user):
 
 class Account:
     def __init__(self, patch):
+        patch.setattr(coordinator, "_now", lambda: NOW)
         patch.setattr(coordinator, "async_call_later", Mock())
         patch.setattr(coordinator, "persistent_notification", Mock())
         self.cars = {FIRST: "first", SECOND: "second"}

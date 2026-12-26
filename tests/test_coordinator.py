@@ -23,6 +23,7 @@ NOW = datetime(2026, 1, 8, 11, 30, tzinfo=ISRAEL)
 CAR = "00000001"
 OTHER = "00000002"
 SESSION = Parking(987, CAR, 5, 12, "חוף", NOW - timedelta(hours=2), NOW + timedelta(hours=1), NOW, 14.0, 2)
+STARTED = replace(SESSION, start=NOW)
 EXTENDED = replace(SESSION, end=SESSION.end + timedelta(hours=1))
 CONFIRM = {"confirm": True}
 ACCEPT = {**CONFIRM, "accept_confirmation": True}
@@ -31,6 +32,7 @@ APPROVAL = coordinator.StopRequest(SESSION, "testuser", float("inf"), NOW)
 
 @pytest.fixture
 def parking(monkeypatch):
+    monkeypatch.setattr(coordinator, "_now", lambda: NOW)
     monkeypatch.setattr(coordinator, "persistent_notification", Mock())
     monkeypatch.setattr(automatic, "persistent_notification", Mock())
     monkeypatch.setattr(coordinator, "async_call_later", Mock())
@@ -194,10 +196,10 @@ async def test_server_confirmation_is_one_use_and_bound_to_action_vehicle_and_pl
         with pytest.raises(ServiceValidationError):
             await parking.change("start_parking", {**ACCEPT, **args}, user_id="owner")
     parking.client.change.assert_awaited_once_with("start_parking", CAR, 5, 12, None, None)
-    parking.client.active.side_effect = [[], [SESSION]]
-    parking.client.app_active.return_value = [SESSION]
+    parking.client.active.side_effect = [[], [STARTED]]
+    parking.client.app_active.return_value = [STARTED]
     result = await parking.change("start_parking", ACCEPT, user_id="owner")
-    assert result["verified"] and result["app_verified"] and result["parking"] == SESSION.summary()
+    assert result["verified"] and result["app_verified"] and result["parking"] == STARTED.summary()
     assert parking.client.app_active.await_count == 2
     parking.client.change.assert_awaited_with("start_parking", CAR, 5, 12, None, "test-code")
     # The same code cannot be reused after the duplicate guard expires but before its own deadline.
@@ -525,14 +527,100 @@ def quoted(parking, monkeypatch):
 
 
 async def test_quoted_start_matches_fresh_terms_and_checks_both_views_once(quoted):
-    quoted.client.active.side_effect = [[], [SESSION]]
-    quoted.client.app_active.return_value = [SESSION]
+    quoted.client.active.side_effect = [[], [STARTED]]
+    quoted.client.app_active.return_value = [STARTED]
     result = await quoted.change("start_parking", {**TERMS, "expected_close": "2026-01-08T10:30:00Z"})
     assert result["verified"] and result["app_verified"]
-    quoted.client.tariffs.assert_awaited_once_with(5, 12)
+    assert [call.args for call in quoted.client.tariffs.await_args_list] == [(5, 12), (5, 12)]
     quoted.client.change.assert_awaited_once_with("start_parking", CAR, 5, 12, None, None)
     with pytest.raises(ServiceValidationError):
         await quoted.change("start_parking", TERMS)
+    quoted.client.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "app_id",
+        "session_id",
+        "both_ids",
+        "no_tariff",
+        "price",
+        "disappeared",
+        "ambiguous",
+        "changed_close",
+        "offline",
+        "late_start",
+        "overrun",
+    ],
+)
+async def test_post_start_tariff_failure_keeps_the_permit_visible_without_retry(quoted, problem):
+    row = STARTED
+    if problem == "late_start":
+        row = replace(row, start=NOW - timedelta(minutes=3))
+    if problem == "overrun":
+        row = replace(row, end=row.end + timedelta(minutes=1))
+    live = replace(row, tariff_id=99) if problem in ("both_ids", "session_id") else row
+    app = replace(row, tariff_id=99) if problem in ("both_ids", "app_id") else row
+    if problem == "no_tariff":
+        live = app = replace(row, tariff_id=None)
+    after = {
+        "price": [{**RATE, "HourPrice": 7}],
+        "disappeared": [],
+        "ambiguous": [RATE, {**RATE, "ID": 91}],
+        "changed_close": [{**RATE, "EndAt": "14:00"}],
+        "offline": CelloError("offline"),
+    }
+    quoted.client.active.side_effect = [[], [live]]
+    quoted.client.app_active.return_value = [app]
+    quoted.client.tariffs.side_effect = [[RATE], after.get(problem, [RATE])]
+    with pytest.raises(HomeAssistantError):
+        await quoted.change("start_parking", TERMS)
+    assert quoted.last_result["status"] == "unverified"
+    assert quoted.selected == live
+    if problem != "late_start":
+        assert quoted.last_result["detail"] == coordinator.TARIFF_WARNING
+    with pytest.raises(ServiceValidationError):
+        await quoted.change("start_parking", TERMS)
+    quoted.client.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize("problem", ["stale_app", "app_expired", "future", "old_start"])
+async def test_both_start_views_must_be_current(quoted, problem):
+    row = STARTED
+    if problem == "future":
+        row = replace(row, start=NOW + timedelta(minutes=2))
+    elif problem == "old_start":
+        row = SESSION
+    app = row
+    if problem == "app_expired":
+        app = replace(row, server_time=row.end)
+    if problem == "stale_app":
+        row = replace(row, start=NOW - timedelta(seconds=80))
+        app = replace(row, server_time=NOW - timedelta(seconds=100))
+    quoted.client.active.side_effect = [[], [row]]
+    quoted.client.app_active.return_value = [app]
+    with pytest.raises(HomeAssistantError):
+        await quoted.change("start_parking", TERMS)
+    assert quoted.last_result["status"] == "unverified"
+    quoted.client.change.assert_awaited_once()
+
+
+@pytest.mark.parametrize("caught_up", [True, False])
+async def test_provider_clock_skew_only_repeats_the_reads(quoted, monkeypatch, caught_up):
+    delay = AsyncMock()
+    monkeypatch.setattr(coordinator.asyncio, "sleep", delay)
+    future = replace(STARTED, start=NOW + timedelta(seconds=6))
+    active = replace(future, server_time=future.start)
+    quoted.client.active.side_effect = [[], [active], [active]]
+    quoted.client.app_active.side_effect = [[future], [active if caught_up else future]]
+    if caught_up:
+        assert (await quoted.change("start_parking", TERMS))["verified"]
+    else:
+        with pytest.raises(HomeAssistantError):
+            await quoted.change("start_parking", TERMS)
+        assert quoted.last_result["status"] == "unverified"
+    delay.assert_awaited_once_with(6)
     quoted.client.change.assert_awaited_once()
 
 
@@ -589,11 +677,11 @@ async def test_additional_confirmation_retains_approved_terms(quoted, change):
         await quoted.change("start_parking", TERMS, user_id="owner")
     quoted.enter_reference("owner", quoted._pending.reference)
     if change == "match":
-        quoted.client.active.side_effect = [[], [SESSION]]
-        quoted.client.app_active.return_value = [SESSION]
+        quoted.client.active.side_effect = [[], [STARTED]]
+        quoted.client.app_active.return_value = [STARTED]
         result = await quoted.confirm_offer("owner")
         assert result["app_verified"]
-        assert quoted.client.tariffs.await_count == 2
+        assert quoted.client.tariffs.await_count == 3
         quoted.client.change.assert_awaited_with("start_parking", CAR, 5, 12, None, "remote-code")
         return
     if change == "cancel":
@@ -804,6 +892,8 @@ async def test_renewal_revalidates_before_stop(parking, renewal_quote, reason, m
         "wrong_car",
         "wrong_zone",
         "wrong_rate",
+        "changed_price",
+        "app_rate_only",
         "same_id",
         "unchanged_end",
         "duplicate",
@@ -852,6 +942,11 @@ async def test_one_result_per_renewal_and_no_replay(parking, renewal_quote, case
         if case == "duplicate":
             rows.append(replace(REPLACEMENT, id=989))
         client.active.return_value = rows
+        if case == "changed_price":
+            client.tariffs.return_value = [{**client.tariffs.return_value[0], "HourPrice": 8}]
+        if case == "app_rate_only":
+            client.app_active.return_value = [replace(REPLACEMENT, tariff_id=9)]
+            return
         if case != "start_disagrees":
             client.app_active.return_value = rows
 
@@ -876,6 +971,8 @@ async def test_one_result_per_renewal_and_no_replay(parking, renewal_quote, case
     assert result["status"] == ("verified" if verified else "unverified")
     if not verified:
         stage = "stop_unknown" if case.startswith("stop_") else "restart_unknown"
+        if case in ("wrong_rate", "changed_price", "app_rate_only"):
+            stage = "restart_tariff"
         assert result["detail"] == coordinator.EXTENSION_REASONS[stage]
         assert result["renewal_issue"] == f"extension_{stage}"
     assert result["notification_source"] == "renewal"

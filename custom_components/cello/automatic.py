@@ -22,7 +22,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import slugify
 
 from .api import ISRAEL, CelloError, Parking
-from .hours import Window, opening_after_close, valid_start, window
+from .hours import Window, opening_after_close, rate_for_day, valid_start, window
 from .preferences import SpendingBlocked, _has_storage
 
 if TYPE_CHECKING:
@@ -587,6 +587,7 @@ class AutoParking:
             not p
             or p.end <= old.end
             or not p.start <= now < p.end
+            or p.tariff_id != old.tariff_id
             or (p.city_id, p.zone_id) != (old.city_id, old.zone_id)
         ):
             return
@@ -990,9 +991,16 @@ class AutoParking:
         await self.phone_for(s["owner"], s["phone"])
         rates = await self.c.client.tariffs(city, zone)
         excluded = await self._calendar(_now().date())
-        if p is None and car not in await self.c.client.vehicles():
-            await self._block("הרכב כבר אינו זמין בחשבון. החניה לא הופעלה.")
-            return
+        if p is None:
+            if car not in await self.c.client.vehicles():
+                await self._block("הרכב כבר אינו זמין בחשבון. החניה לא הופעלה.")
+                return
+            morning = rate_for_day(
+                self._time("tomorrow_at").date(), city, zone, s["tomorrow_id"], rates, excluded_dates=excluded
+            )
+            if not morning or morning.price != s["tomorrow_price"]:
+                await self._block("התעריף שאושר לבוקר לא אומת. החניה לא הופעלה.")
+                return
 
         def permitted(before: Parking | None) -> bool:
             now = _now()
@@ -1056,7 +1064,15 @@ class AutoParking:
             else:
                 result = await self.c.change(
                     "start_parking",
-                    {"vehicle": car, "confirm": True, "city_id": city, "zone_id": zone},
+                    {
+                        "vehicle": car,
+                        "confirm": True,
+                        "city_id": city,
+                        "zone_id": zone,
+                        "expected_tariff": morning.tariff_id,
+                        "expected_price": morning.price,
+                        "expected_close": morning.closes.isoformat(),
+                    },
                     guard=before_send,
                     user_id=s["owner"],
                     notification_source="renewal",
@@ -1071,7 +1087,7 @@ class AutoParking:
             await self._block(str(err))
             return
         except (CelloError, HomeAssistantError, TimeoutError) as err:
-            if p and attempted:
+            if p and attempted and getattr(err, "event", None) != "extension_restart_tariff":
                 self._follow_up = (p, attempted)
             if offer_pending(self.c, car):
                 await self._block(

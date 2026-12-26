@@ -26,7 +26,8 @@ PARKED = Parking(
 DATA = {"customer_id": "1122", "app_key": "local-key", "token": "local-token", "session_id": "local-id"}
 
 
-async def test_setup_and_services(tmp_path):
+async def test_setup_and_services(tmp_path, monkeypatch):
+    monkeypatch.setattr("custom_components.cello.coordinator._now", lambda: NOW)
     (tmp_path / "custom_components").symlink_to(ROOT / "custom_components", target_is_directory=True)
     hass = HomeAssistant(str(tmp_path))
     loader.async_setup(hass)
@@ -253,8 +254,9 @@ async def test_setup_and_services(tmp_path):
         assert state("binary_sensor.cello_parking_active") == "off"
         assert state("sensor.cello_minutes_remaining") == "unknown"
         await choose("zone", "חוף [2]")
-        client.active.side_effect = [[], [], [], [PARKED]]
-        client.app_active.side_effect = [[], [PARKED]]
+        started = replace(PARKED, start=NOW - timedelta(seconds=30))
+        client.active.side_effect = [[], [], [], [started]]
+        client.app_active.side_effect = [[], [started]]
         client.change.side_effect = [ConfirmationNeeded("Synthetic offer", "private-code"), None]
         with pytest.raises(ServiceValidationError, match="Synthetic offer"):
             await action("start_parking", confirm=True, context=Context(user_id=user.id))
@@ -311,7 +313,7 @@ async def _check_manual_renewal(hass, entry, client, owner, action):
     indirect = Context(user_id=owner.user_id, parent_id=owner.id)
     other = await hass.auth.async_create_user("Second operator", group_ids=[GROUP_ID_ADMIN])
     replacement = replace(PARKED, id=1001, start=NOW, end=NOW + timedelta(hours=3))
-    views = ([PARKED], [], [replacement])
+    views = ([runtime.selected], [], [replacement])
     entries = hass.config_entries.async_entries
     phones = [
         Mock(

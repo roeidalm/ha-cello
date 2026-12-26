@@ -358,7 +358,20 @@ async def test_morning_restart_is_one_use_and_resumes_renewals_after_ha_restart(
     await sim.at(MORNING - MINUTE)
     sim.assert_no_attempts()
     await sim.at(MORNING)
-    assert sim.writes == [("start_parking", {"confirm": True, "vehicle": CAR, "city_id": 7, "zone_id": 5})]
+    assert sim.writes == [
+        (
+            "start_parking",
+            {
+                "confirm": True,
+                "vehicle": CAR,
+                "city_id": 7,
+                "zone_id": 5,
+                "expected_tariff": FRIDAY["ID"],
+                "expected_price": FRIDAY["HourPrice"],
+                "expected_close": MORNING.replace(hour=15, minute=30).isoformat(),
+            },
+        )
+    ]
     await sim.press(actions["tomorrow"])
     await sim.at(MORNING + MINUTE)
     sim.c.change.assert_awaited_once()
@@ -900,6 +913,7 @@ async def test_verified_later_coverage_is_accurate_once_and_never_retries(sim, s
         replace(FINAL, id=43, start=EXTEND - MINUTE),
         replace(FINAL, id=43, start=END, city_id=100),
         replace(FINAL, id=43, start=END, zone_id=100),
+        replace(FINAL, id=43, start=END, tariff_id=100),
         replace(FINAL, id=43, start=END, vehicle="other"),
         replace(FINAL, id=43, start=END, end=END + MINUTE),
         replace(FINAL, start=END),
@@ -1006,7 +1020,18 @@ async def test_explicit_sunday_consent_is_separate_from_skip_and_rechecked(sim, 
     await sim.at(SUNDAY + MINUTE)
     if change == "none":
         assert sim.writes == [
-            ("start_parking", {"confirm": True, "vehicle": CAR, "city_id": 7, "zone_id": 5})
+            (
+                "start_parking",
+                {
+                    "confirm": True,
+                    "vehicle": CAR,
+                    "city_id": 7,
+                    "zone_id": 5,
+                    "expected_tariff": WEEK["ID"],
+                    "expected_price": WEEK["HourPrice"],
+                    "expected_close": SUNDAY.replace(hour=18, minute=0).isoformat(),
+                },
+            )
         ]
     else:
         sim.assert_no_attempts()
