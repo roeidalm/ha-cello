@@ -28,6 +28,7 @@ from .api import (
     Parking,
 )
 from .availability import availability
+from .checkout import Checkout
 from .const import DEFAULT_WARNING, DOMAIN, POLL_SECONDS
 from .fleet import Fleet
 from .fleet_auto import FleetAuto
@@ -135,6 +136,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self.client = client
         self.stats = DailyStats()
         self.fleet = Fleet(self)
+        self.checkout = Checkout(self)
         self.renewal = ManualRenewal(self)
         self.auto = FleetAuto(self)
         self.planner = Planner(self)
@@ -195,6 +197,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
 
     @callback
     def dismiss(self) -> None:
+        self.checkout.clear()
         self.renewal.pending = None
         self._clear_stop()
         for vehicle in tuple(self._offers):

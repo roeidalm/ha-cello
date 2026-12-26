@@ -641,6 +641,75 @@
         }
       }
     },
+    "checkout_options": {
+      "name": "Lot and toll options",
+      "description": "Read available actions for a vehicle without submitting a request.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "section": {
+          "name": "Service"
+        },
+        "query": {
+          "name": "Lot name or address"
+        }
+      }
+    },
+    "request_checkout": {
+      "name": "Review lot or toll terms",
+      "description": "Refresh the offer and issue a personal review valid for 90 seconds.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "option_id": {
+          "name": "Option ID"
+        }
+      }
+    },
+    "cancel_checkout": {
+      "name": "Dismiss the review",
+      "description": "Discard the local approval without changing the service.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "checkout_id": {
+          "name": "Personal review ID"
+        }
+      }
+    },
+    "confirm_checkout": {
+      "name": "Approve a payment or membership change",
+      "description": "May incur charges. Review and approve once in the dashboard.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
+        },
+        "checkout_id": {
+          "name": "Personal review ID"
+        },
+        "accept_terms": {
+          "name": "I accept the displayed terms"
+        },
+        "confirm": {
+          "name": "Approve this operation"
+        }
+      }
+    },
     "download_document": {
       "name": "Download a PDF",
       "description": "Prepare a private account report or invoice for download.",
@@ -771,6 +840,15 @@
         "expected_at": {
           "name": "Reviewed action time (ISO 8601)"
         }
+      }
+    }
+  },
+  "selector": {
+    "checkout_section": {
+      "options": {
+        "payment": "Lot payment",
+        "subscriptions": "Parking passes",
+        "tolls": "Toll roads"
       }
     }
   }

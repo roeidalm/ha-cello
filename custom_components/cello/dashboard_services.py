@@ -6,6 +6,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from .account import account_report, download_document, search_lots
 from .api import AuthError, CelloError
+from .checkout import CHECKOUT_SERVICES
 from .fleet import FLEET_SERVICES
 from .history_report import report
 from .planning_services import CONSENT, PLACE
@@ -13,6 +14,7 @@ from .planning_services import CONSENT, PLACE
 VEHICLE = {vol.Required("vehicle"): str}
 MONTH = {vol.Required("month"): str}
 DASHBOARD_SERVICES = {
+    **CHECKOUT_SERVICES,
     **FLEET_SERVICES,
     "get_journal": {},
     "history_report": {**VEHICLE, vol.Optional("start"): str, vol.Optional("end"): str},
@@ -46,6 +48,8 @@ async def handle_dashboard(runtime, call: ServiceCall) -> dict:
             return await runtime.fleet.action(call)
         if "vehicle" in data and data["vehicle"] not in runtime.vehicle_choices:
             raise ServiceValidationError("יש לבחור רכב רשום בחשבון.")
+        if call.service in CHECKOUT_SERVICES:
+            return await runtime.checkout.action(call)
         if call.service == "get_journal":
             return await runtime.journal.read(call)
         if call.service == "history_report":

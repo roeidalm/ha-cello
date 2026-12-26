@@ -1,5 +1,9 @@
 # Privacy and security
 
+Lot payments and subscription changes require a direct administrator and a separate, single-use review. The review binds the user, account, affected vehicles, provider identifiers and displayed terms for 90 seconds. The component keeps these choices in memory. HA can record service arguments, including a vehicle number, a lot search and opaque review IDs. Keep traces and backups private. Do not connect these actions to automations. The journal records only the category, time and verification outcome.
+
+Plate payment authorizes a variable charge for the current visit. The final amount is determined at exit. Toll registration can incur future charges. Street parking spending limits do not cap either service or purchases of parking passes. The integration uses Cello's existing payment method and never requests card details. It checks the account again after submission and never automatically repeats an uncertain request. A short in-memory cooldown cannot prevent activity outside HA or survive a restart. If verification fails, check Cello before making another payment.
+
 Keep your client registration value, session data and Home Assistant backups private. The setup flow sends your mobile number and SMS code directly to Cello. It stores the selected account identifier and session credentials in a Home Assistant config entry. The integration does not persist the phone number or SMS code. The optional registration file is read only during sign-in and can be removed after setup. Keep the original in a secure location.
 
 Plate numbers, parking locations, timestamps and amounts appear in Home Assistant states, events and potentially history, traces and notifications. Restrict access to trusted users. A person who can invoke the parking actions can cause charges or end parking coverage. Never expose the actions to a public webhook.

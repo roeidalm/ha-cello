@@ -493,6 +493,223 @@ test("lot search sends only the explicit query and escapes all returned labels",
   assert.doesNotMatch(card.html, /data-do="(pay|start|stop|extend)/);
 });
 
+function checkoutDashboard(section = "payment") {
+  const card = dashboard();
+  const vehicle = place.vehicle;
+  card.ha.user = { id: "driver" };
+  card.account = {
+    tab: section === "tolls" ? "tolls" : "lots",
+    month: "2029-12",
+    vehicle,
+    owner: card.ha.user.id,
+    result: { lots: [], active_lots: [], tolls: [] },
+  };
+  card.offer = {
+    title: "מקום <בדיקה>",
+    label: section === "payment" ? "תשלום בחניון" : "אישור המנוי",
+    amount: section === "payment" ? 12.3 : null,
+    recurring: section === "payment" ? "" : "לפי שימוש",
+    terms: 'אישור <אישי> "בלבד"',
+    terms_url: "https://www.cellopark.co.il/terms?type=lot&lang=he",
+  };
+  card.calls = [];
+  card.read = async (service, data) => {
+    card.calls.push([service, { ...data }]);
+    switch (service) {
+      case "checkout_options":
+        return { items: card.items || [{
+          title: "<חניון>",
+          detail: "<רחוב>",
+          offers: [{ ...card.offer, option_id: "private-option" }],
+        }] };
+      case "account_report":
+        return { lots: [], active_lots: [], tolls: [] };
+      case "request_checkout":
+        return { ...card.offer, vehicle, section, expires_in: 90, checkout_id: "private-preview", ...card.override };
+      case "cancel_checkout":
+        return { cancelled: true };
+      case "confirm_checkout":
+        if (card.fail) throw Error("private-error");
+        return { verified: true, message: "<תוצאה>", ...card.outcome };
+      default:
+        assert.fail("Unexpected service " + service);
+    }
+  };
+  card.accept = { name: "acceptCheckout", checked: false };
+  card.pay = { dataset: { ready: "true" }, disabled: true };
+  card.sheet = {
+    querySelector: (selector) =>
+      selector === "[name=acceptCheckout]" ? card.accept :
+      selector === "[name=checkoutQuery]" ? { value: card.query } : card.pay,
+  };
+  card.dialog.close = () => { card.dialog.open = false; };
+  card.drawAccount();
+  return card;
+}
+
+test("payment is bound to the current vehicle, visible exact price and reviewed terms, not the history month", async () => {
+  const card = checkoutDashboard();
+  assert.match(card.html, /data-id="payment".*תשלום בחניון.*data-id="subscriptions".*מנויי חניונים.*חודש חיוב/s);
+  await card.action("checkoutOptions", "payment");
+  assert.match(card.html, /&lt;חניון&gt;.*&lt;רחוב&gt;.*data-do="reviewCheckout".*12\.30 ₪/s);
+  assert.doesNotMatch(card.html, /private-|payCheckout|<רחוב>/);
+  await assert.rejects(card.action("payCheckout"));
+  await assert.rejects(card.action("reviewCheckout", "1"));
+  await card.action("reviewCheckout", "0");
+  assert.match(card.html, /demo001.*מקום &lt;בדיקה&gt;.*12\.30 ₪.*&lt;אישי&gt;.*&amp;lang=he.*noopener noreferrer/s);
+  assert.match(card.html, /acceptCheckout.*cancelCheckout.*payCheckout.*disabled.*תשלום בחניון.*12\.30 ₪/s);
+  assert.doesNotMatch(card.html, /private-|<אישי>/);
+  await assert.rejects(card.action("payCheckout"), /יש לאשר/);
+  assert.deepEqual(card.calls, [
+    ["checkout_options", { vehicle: place.vehicle, section: "payment" }],
+    ["request_checkout", { vehicle: place.vehicle, option_id: "private-option" }],
+  ]);
+  card.accept.checked = true;
+  card.pay.dataset.ready = "";
+  await card.change(card.accept);
+  assert.equal(card.pay.disabled, true);
+  card.pay.dataset.ready = "true";
+  await card.change(card.accept);
+  assert.equal(card.pay.disabled, false);
+  await card.action("payCheckout");
+  assert.deepEqual(card.calls.at(-1), ["confirm_checkout", {
+    vehicle: place.vehicle, checkout_id: "private-preview", accept_terms: true, confirm: true,
+  }]);
+  assert.match(card.html, /אומתה מול Cello.*12\.30 ₪.*&lt;תוצאה&gt;.*refreshAccount/s);
+  assert.doesNotMatch(card.html, /payCheckout|private-|<תוצאה>/);
+  await assert.rejects(card.action("payCheckout"));
+  assert.equal(card.calls.length, 3);
+  await card.action("refreshAccount");
+  assert.deepEqual(card.calls.at(-1), ["account_report", { vehicle: place.vehicle, month: "2029-12" }]);
+});
+
+test("subscription lookup, optional variable costs and cancellation never commit a change", async () => {
+  for (const section of ["subscriptions", "tolls"]) {
+    const card = checkoutDashboard(section);
+    await card.action("checkoutOptions", section);
+    assert.equal(card.calls[0][1].section, section);
+    if (section === "subscriptions") {
+      assert.match(card.html, /name="checkoutQuery"/);
+      card.query = "x";
+      await assert.rejects(card.action("searchCheckout"), /2 עד 64/);
+      card.query = "   מרכז  ";
+      await card.action("searchCheckout");
+      assert.deepEqual(card.calls.at(-1), ["checkout_options", { vehicle: place.vehicle, section, query: "מרכז" }]);
+    } else {
+      assert.doesNotMatch(card.html, /checkoutQuery/);
+      await assert.rejects(card.action("searchCheckout"));
+    }
+    await card.action("reviewCheckout", "0");
+    assert.match(card.html, /לא נמסר סכום קבוע.*לפי שימוש/s);
+    assert.doesNotMatch(card.html, /0\.00 ₪|חינם|ללא חיוב/);
+    await card.action(section === "tolls" ? "close" : "cancelCheckout");
+    assert.deepEqual(card.calls.at(-1), ["cancel_checkout", { vehicle: place.vehicle, checkout_id: "private-preview" }]);
+    await assert.rejects(card.action("payCheckout"));
+    assert.ok(!card.calls.some(([service]) => service === "confirm_checkout"));
+  }
+});
+
+test("plate-based parking search discloses the variable exit charge before any approval", async () => {
+  const card = checkoutDashboard();
+  Object.assign(card.offer, {
+    label: "אישור תשלום בחניון",
+    amount: null,
+    recurring: "חיוב חד־פעמי לפי תעריף החניון ביציאה",
+    terms: "ייתכן חיוב בעמלה לפי מסלול החשבון.",
+    terms_url: "https://www.cello-app.com/parks/",
+  });
+  card.items = [];
+  await card.action("checkoutOptions", "payment");
+  assert.match(card.html, /מספר הרכב.*checkoutQuery.*אין כרגע חניה/s);
+  assert.doesNotMatch(card.html, /reviewCheckout|payCheckout/);
+  card.query = "   אזור לדוגמה  ";
+  card.items = null;
+  await card.action("searchCheckout");
+  assert.deepEqual(card.calls.at(-1), ["checkout_options", {
+    vehicle: place.vehicle, section: "payment", query: "אזור לדוגמה",
+  }]);
+  assert.match(card.html, /reviewCheckout.*חיוב חד־פעמי/s);
+  await card.action("reviewCheckout", "0");
+  assert.match(card.html, /ייקבע ביציאה מהחניון.*תעריף החניון.*בעמלה.*www\.cello-app\.com\/parks\/.*payCheckout/s);
+  assert.doesNotMatch(card.html, /0\.00 ₪|חינם|ללא חיוב/);
+  assert.equal(card.calls.length, 3);
+});
+
+test("checkout rejects unsafe terms links, incomplete prices and untrusted previews", async () => {
+  for (const patch of [
+    { amount: null }, { amount: -1 }, { amount: 1.005 }, { amount: "12" }, { amount: NaN },
+    { terms_url: "https://cellopark.co.il.example.org/terms" },
+    { terms_url: "http://cellopark.co.il/" },
+    { terms_url: "https://x" + "@" + "cellopark.co.il/" },
+    { terms_url: "javascript:void(0)" },
+    { terms_url: "https://notcello.co.il/" },
+    { terms_url: "https://test.cello-app.com/" },
+    { terms_url: "https://www.cellopark-il.com:8443/" },
+  ]) {
+    const card = checkoutDashboard();
+    Object.assign(card.offer, patch);
+    await card.action("checkoutOptions", "payment");
+    assert.doesNotMatch(card.html, /reviewCheckout|payCheckout|href=/);
+    await assert.rejects(card.action("reviewCheckout", "0"));
+    assert.equal(card.calls.length, 1);
+  }
+  for (const patch of [
+    { amount: 13 }, { title: "שונה" }, { vehicle: "another" }, { section: "tolls" }, { label: "ביטול" },
+    { terms: "שינוי" }, { terms_url: "" }, { recurring: "חודשי" }, { expires_in: 0 }, { checkout_id: "" },
+  ]) {
+    const card = checkoutDashboard();
+    card.override = patch;
+    await card.action("checkoutOptions", "payment");
+    await assert.rejects(card.action("reviewCheckout", "0"), /השתנו/);
+    assert.doesNotMatch(card.html, /payCheckout/);
+    await assert.rejects(card.action("payCheckout"));
+    assert.equal(card.calls.length, 2);
+  }
+});
+
+test("stale selections, owner, tab, expired approvals and cross-vehicle responses are refused", async () => {
+  for (const mutate of [
+    (c) => { c.ha.user.id = "other"; },
+    (c) => { c.ha.states["select.cello_vehicle"].state = "another"; },
+    (c) => { c.checkout.expires = Date.now() - 1; },
+    (c) => { c.account.tab = "tolls"; },
+    (c) => { c.account = { ...c.account }; },
+    (c) => { c.dialog.open = false; },
+  ]) {
+    const card = checkoutDashboard();
+    await card.action("checkoutOptions", "payment");
+    await card.action("reviewCheckout", "0");
+    card.accept.checked = true;
+    mutate(card);
+    await assert.rejects(card.action("payCheckout"));
+    assert.equal(card.calls.length, 2);
+  }
+  const card = checkoutDashboard();
+  await assert.rejects(card.action("checkoutOptions", "tolls"));
+  await assert.rejects(card.action("checkoutOptions", "__proto__"));
+  card.fleetData = { user_id: "driver", cars: [{ vehicle: place.vehicle, assigned_user: "other" }] };
+  card.drawAccount();
+  assert.doesNotMatch(card.html, /checkoutOptions/);
+  await assert.rejects(card.action("checkoutOptions", "payment"));
+  assert.equal(card.calls.length, 0);
+});
+
+test("an uncertain checkout is never reported as success, resubmitted or leaked", async () => {
+  for (const outcome of [null, { verified: false }, { verified: "true" }, { vehicle: "another" }]) {
+    const card = checkoutDashboard("tolls");
+    card.fail = !outcome;
+    card.outcome = outcome;
+    await card.action("checkoutOptions", "tolls");
+    await card.action("reviewCheckout", "0");
+    card.accept.checked = true;
+    await card.action("payCheckout");
+    assert.match(card.html, /לא אומתה.*לפני כל פעולה נוספת/s);
+    assert.doesNotMatch(card.html, /אומתה מול Cello|payCheckout|private-/);
+    await assert.rejects(card.action("payCheckout"));
+    assert.equal(card.calls.length, 3);
+  }
+});
+
 // Synthetic cars share their last three digits so a suffix can never stand in for a vehicle ID.
 const firstCar = "000001";
 const secondCar = "010001";

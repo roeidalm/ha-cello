@@ -1,4 +1,4 @@
-"""Read-only account views. Do not store, log, publish or return signed document URLs."""
+"""Read-only account views. Never store, log, publish or return signed document URLs."""
 
 from __future__ import annotations
 
@@ -135,8 +135,8 @@ def _toll_status(cars: list[dict], vehicle: str) -> tuple[bool, list[dict]]:
     if not selected:
         return False, []
     names = (
-        ("Road6StatusDesc", "כביש 6"),
-        ("Road6GeneralStatusDesc", "כביש 6 צפון"),
+        ("Road6GeneralStatusDesc", "כביש 6"),
+        ("Road6StatusDesc", "כביש 6 צפון"),
         ("FastLaneStatusDesc", "הנתיב המהיר"),
     )
     return True, [

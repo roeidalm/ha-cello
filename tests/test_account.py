@@ -92,6 +92,17 @@ async def test_lots_tolls_invoices_separated_by_vehicle_and_scrubbed(client):
     client.change.assert_not_called()
 
 
+async def test_agreement_with_the_toll_registration_screen(client):
+    client.data["TollRoads/GetCars"]["Cars"][0].update(
+        Road6StatusDesc="north", Road6GeneralStatusDesc="general"
+    )
+    report = await account_report(client, CAR, MONTH)
+    assert report["roads"][:2] == [
+        {"name": "כביש 6", "status": "general"},
+        {"name": "כביש 6 צפון", "status": "north"},
+    ]
+
+
 async def test_missing_data_unlike_empty_lists_and_expired_auth(client):
     client.data["Info/GetInvoices"] = {"List": []}
     client.data["TollRoads/GetCars"] = {"Cars": []}

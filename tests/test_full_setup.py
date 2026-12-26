@@ -465,6 +465,13 @@ async def _check_dashboard(hass, client, owner, action):
         ("remove_favorite", place),
         ("set_limits", caps),
         ("account_report", {"vehicle": VEHICLE, "month": month}),
+        ("checkout_options", {"vehicle": VEHICLE, "section": "payment"}),
+        ("request_checkout", {"vehicle": VEHICLE, "option_id": "a" * 32}),
+        ("cancel_checkout", {"vehicle": VEHICLE, "checkout_id": "a" * 32}),
+        (
+            "confirm_checkout",
+            {"vehicle": VEHICLE, "checkout_id": "a" * 32, "accept_terms": True, "confirm": True},
+        ),
         ("search_lots", {"query": "sample"}),
         ("download_document", {"kind": "report", "month": month}),
     ):
@@ -475,6 +482,7 @@ async def _check_dashboard(hass, client, owner, action):
         await action("preferences", context=owner, vehicle="unregistered")
     with pytest.raises(vol.Invalid):
         await action("set_limits", context=owner, **{**caps, "confirm": False})
+    await _check_checkout(action, client, owner)
     saved = await action("save_favorite", context=owner, **place)
     assert saved["favorites"][0]["zone"] == "חוף"
     assert (await action("set_limits", context=owner, **caps))["monthly"] == 100
@@ -669,6 +677,58 @@ async def _check_planner(hass, entry, client, owner, action):
         assert (await action("cancel_plan", context=owner, **cancel))["plans"] == []
         assert entry.runtime_data.planner._timer is None
         assert (await action("list_plans", context=owner))["plans"] == []
+
+
+async def _check_checkout(action, client, owner):
+    """Exercise the real HA service registry with a synthetic lot and strictly fake transport."""
+    submitted = []
+    lot = {"ID": 5, "Name": "חניון", "Address": "כתובת", "ConfirmationType": 9, "Status": None}
+    active = []
+
+    async def fake(route, *, params=None, fresh=False, body=None):
+        if body is not None:
+            assert route == "ParkingLot/ApprovePayment"
+            submitted.append(body)
+            active.append(
+                {
+                    "ID": 17,
+                    "CustomerID": 22,
+                    "CarNumber": VEHICLE,
+                    "ParkingLotID": 5,
+                    "DateIn": "02-01-2024 15:20",
+                    "Status": 1,
+                }
+            )
+            return {"TransactionId": 17}
+        assert fresh
+        return {
+            "App/GetStatus": {"ActiveParkingLotSessions": active},
+            "AccountSettings/GetServices": {"Settings": {"ServiceStatus": True, "ParkingLotsService": True}},
+            "ParkingLot/GetAutoApprovalParkingLots": {"Data": {}},
+            "ParkingLot/Search": {"ParkingLots": [lot]},
+            "Car": {"Cars": [{"Number": VEHICLE}], "PendingCars": []},
+        }[route]
+
+    owner_args = {"vehicle": VEHICLE, "context": owner}
+    with (
+        patch.object(client, "_request", new=AsyncMock(side_effect=fake)),
+        patch.object(client, "customer_id", new="22", create=True),
+    ):
+        for dismiss in (True, False):
+            data = await action("checkout_options", **owner_args, section="payment", query="חניון")
+            [choice] = data["items"][0]["offers"]
+            review = await action("request_checkout", **owner_args, option_id=choice["option_id"])
+            confirm = {**owner_args, "checkout_id": review["checkout_id"], "confirm": True}
+            with pytest.raises(vol.Invalid):
+                await action("confirm_checkout", **confirm, accept_terms=False)
+            assert not submitted
+            if dismiss:
+                await action("cancel_checkout", **owner_args, checkout_id=review["checkout_id"])
+            else:
+                assert (await action("confirm_checkout", **confirm, accept_terms=True))["verified"]
+            with pytest.raises(ServiceValidationError):
+                await action("confirm_checkout", **confirm, accept_terms=True)
+        assert submitted == [{"ParkingLotID": 5, "CodeType": 9, "Code": VEHICLE, "Approved": True}]
 
 
 def test_service_metadata_and_translation_parity():

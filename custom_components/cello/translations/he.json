@@ -641,6 +641,75 @@
         }
       }
     },
+    "checkout_options": {
+      "name": "אפשרויות חניונים ואגרה",
+      "description": "הצגת פעולות זמינות לרכב ללא חיוב או שינוי.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "section": {
+          "name": "שירות"
+        },
+        "query": {
+          "name": "שם חניון או כתובת"
+        }
+      }
+    },
+    "request_checkout": {
+      "name": "בדיקת תנאי הפעולה",
+      "description": "בדיקת ההצעה מחדש והכנת אישור אישי ל־90 שניות.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "option_id": {
+          "name": "מזהה בחירה"
+        }
+      }
+    },
+    "cancel_checkout": {
+      "name": "סגירת בקשת האישור",
+      "description": "ביטול האישור המקומי בלבד. המנוי והחניה נשארים ללא שינוי.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "checkout_id": {
+          "name": "מזהה אישור אישי"
+        }
+      }
+    },
+    "confirm_checkout": {
+      "name": "אישור תשלום או שינוי מנוי",
+      "description": "פעולה חד־פעמית שעשויה לגרור חיוב. יש לבדוק את התנאים ולאשר אישית בלוח.",
+      "fields": {
+        "config_entry_id": {
+          "name": "חשבון"
+        },
+        "vehicle": {
+          "name": "מספר רכב"
+        },
+        "checkout_id": {
+          "name": "מזהה אישור אישי"
+        },
+        "accept_terms": {
+          "name": "קראתי את התנאים ואני מסכים להם"
+        },
+        "confirm": {
+          "name": "אישור אישי לביצוע"
+        }
+      }
+    },
     "download_document": {
       "name": "הורדת מסמך PDF",
       "description": "הכנת דוח חודשי או חשבונית אישית להורדה מהחשבון.",
@@ -771,6 +840,15 @@
         "expected_at": {
           "name": "המועד שהוצג לאישור (ISO 8601)"
         }
+      }
+    }
+  },
+  "selector": {
+    "checkout_section": {
+      "options": {
+        "payment": "תשלום בחניון",
+        "subscriptions": "מנויי חניונים",
+        "tolls": "כבישי אגרה"
       }
     }
   }

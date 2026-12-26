@@ -110,6 +110,36 @@ const calendarStamp = (date) =>
     : "";
 const enrollment = (flag) => (flag === true ? "פעיל" : flag === false ? "לא פעיל" : "לא ידוע");
 const accountTabs = { lots: "חניונים", tolls: "אגרות", docs: "מסמכים" };
+const checkoutSections = {
+  payment: { tab: "lots", title: "תשלום בחניון", icon: "credit-card-outline" },
+  subscriptions: { tab: "lots", title: "מנויי חניונים", icon: "card-account-details-outline" },
+  tolls: { tab: "tolls", title: "ניהול מנויי אגרה", icon: "road-variant" },
+};
+const checkoutStale = "הרכב או פרטי הפעולה השתנו. יש לחזור לשירותי Cello ולבדוק מחדש.";
+const hasText = (s) => typeof s === "string" && s.trim().length > 0;
+function validTermsLink(link) {
+  if (link == null || link === "") return true;
+  if (!hasText(link) || !/^https:\/\//i.test(link) || /[\\@\s]/.test(link)) return false;
+  try {
+    const url = new URL(link);
+    return !url.port && (
+      url.hostname === "www.cello-app.com" ||
+      /(^|\.)(cellopark\.co\.il|cellopark-il\.com|cello\.co\.il)$/i.test(url.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+function validCheckout(offer, section) {
+  const n = offer?.amount;
+  return (
+    hasText(offer?.label) && hasText(offer.title) && hasText(offer.terms) &&
+    (offer.recurring == null || typeof offer.recurring === "string") &&
+    validTermsLink(offer.terms_url) &&
+    ((n === null && (section !== "payment" || hasText(offer.recurring))) ||
+      (Number.isFinite(n) && n >= 0 && Number(n.toFixed(2)) === n && Number.isSafeInteger(Math.round(n * 100))))
+  );
+}
 const monthAt = () => dateAt(Date.now()).slice(0, 7);
 function periodDates(period) {
   const end = dateAt(Date.now());
@@ -166,15 +196,20 @@ class CelloParkingCard extends HTMLElement {
     });
     this.root.addEventListener("change", (event) => this.run(() => this.change(event.target)));
     this.root.addEventListener("keydown", (event) => {
-      if (event.target.name === "lotQuery" && !event.isComposing && event.key === "Enter") {
+      if (["lotQuery", "checkoutQuery"].includes(event.target.name) && !event.isComposing && event.key === "Enter") {
         event.preventDefault();
-        this.run(() => this.searchLots(true));
+        this.run(() => event.target.name === "lotQuery" ? this.searchLots(true) : this.searchCheckout());
       }
     });
     this.dialog.addEventListener("cancel", (e) => {
       if (this.busy) e.preventDefault();
+      else if (this.checkout?.review) {
+        e.preventDefault();
+        this.run(() => this.cancelCheckout(true));
+      }
     });
     this.dialog.addEventListener("close", () => {
+      clearTimeout(this.checkoutTimer);
       this.draft = null;
       this.unavailablePlace = null;
       this.review = null;
@@ -187,7 +222,7 @@ class CelloParkingCard extends HTMLElement {
       this.detectionCar = null;
       this.locationCheck = this.nearby = null;
       this.report = this.limits = this.favorites = this.pendingLimits = this.removingFavorite = null;
-      this.account = null;
+      this.checkout = this.account = null;
       this.releaseDocument();
       this.sheet.replaceChildren();
       this.paint();
@@ -210,6 +245,8 @@ class CelloParkingCard extends HTMLElement {
   disconnectedCallback() {
     clearInterval(this.timer);
     clearTimeout(this.toastTimer);
+    clearTimeout(this.checkoutTimer);
+    this.checkout = null;
     this.releaseDocument();
   }
   set hass(hass) {
@@ -998,16 +1035,18 @@ class CelloParkingCard extends HTMLElement {
       btn("editLimits", "עריכה") + btn("saveLimits", "שמירת מגבלות", "", "primary"),
     );
   }
-  async loadAccount(changeMonth = false) {
-    const vehicle = changeMonth ? this.account.vehicle : this.vehicle;
+  async loadAccount(changeMonth = false, refresh = false) {
+    const previous = changeMonth || refresh ? this.account : null;
+    const vehicle = previous?.vehicle ?? this.vehicle;
     if (!ok(vehicle)) throw Error("יש לבחור רכב להצגת החיובים.");
-    const month = changeMonth ? this.sheet.querySelector("[name=accountMonth]").value : monthAt();
+    if (vehicle !== this.vehicle) throw Error(checkoutStale);
+    const month = changeMonth ? this.sheet.querySelector("[name=accountMonth]").value : previous?.month ?? monthAt();
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || month < "2000-01" || month > monthAt())
       throw Error("בחרו חודש מינואר 2000 ועד החודש הנוכחי.");
-    this.account = { vehicle, month, tab: changeMonth ? this.account.tab : "lots" };
+    const account = this.account = { vehicle, month, tab: previous?.tab ?? "lots", owner: this.ha.user?.id };
     this.drawAccount(true);
     const result = await this.read("account_report", { vehicle, month });
-    if (!this.dialog.open) return;
+    if (!this.dialog.open || this.account !== account) return;
     this.account.result = result;
     this.drawAccount();
   }
@@ -1056,6 +1095,7 @@ class CelloParkingCard extends HTMLElement {
     );
   }
   drawAccount(loading = false) {
+    this.checkout = null;
     this.releaseDocument();
     const { vehicle, month, tab, result } = this.account;
     const tabs = Object.entries(accountTabs)
@@ -1069,13 +1109,23 @@ class CelloParkingCard extends HTMLElement {
         ),
       )
       .join("");
-    let body = `<div class="segmented periods">${tabs}</div>
-      <div class="query"><label>חודש חיוב<input type="month" dir="ltr" name="accountMonth" value="${esc(month)}" placeholder="YYYY-MM" min="2000-01" max="${monthAt()}" required></label>
-        ${btn("accountMonth", "הצגה", "calendar-search", "soft")}</div>`;
+    let body = `<div class="segmented periods">${tabs}</div>`;
+    if (tab !== "docs" && !loading) {
+      body += `<div class="checkout-head">${icon("car-outline")}${this.vehicleTitle(vehicle)}</div>`;
+      if (this.otherOwner(vehicle)) body += "<p>ניהול השירותים זמין למשתמש המשויך לרכב.</p>";
+      else {
+        const controls = Object.entries(checkoutSections)
+          .filter(([, view]) => view.tab === tab)
+          .map(([section, view]) => btn("checkoutOptions", view.title, view.icon, "soft", `data-id="${section}"`));
+        body += `<div class="actions ledger">${controls.join("")}</div>`;
+      }
+    }
+    const monthFilter = `<div class="query billing"><label>חודש חיוב<input type="month" dir="ltr" name="accountMonth" value="${esc(month)}" placeholder="YYYY-MM" min="2000-01" max="${monthAt()}" required></label>
+        ${btn("accountMonth", "הצגה", "calendar-search", "soft")}</div>
+        <p class="expense-date">${fmt(month + "-01", { month: "long", year: "numeric" })}${tab === "docs" ? " · כל החשבון" : ""}</p>`;
     if (loading) body += '<p class="note" role="status">טוען את נתוני החשבון…</p>';
     else if (result) {
-      body += `<p class="expense-date">${fmt(month + "-01", { month: "long", year: "numeric" })}${tab === "docs" ? " · כל החשבון" : " · " + this.vehicleTitle(vehicle)}</p>`;
-      if (tab === "docs") body += this.documentList(result, month);
+      if (tab === "docs") body += monthFilter + this.documentList(result, month);
       else if (tab === "lots") {
         body +=
           summaryRow("שירות חניונים בחשבון", enrollment(result.lot_service)) +
@@ -1084,6 +1134,7 @@ class CelloParkingCard extends HTMLElement {
             Number.isInteger(result.lot_subscriptions) ? result.lot_subscriptions : "—",
           ) +
           this.chargeList("חניה בחניון כעת", result.active_lots, true) +
+          monthFilter +
           this.chargeList("חיובי חניונים", result.lots);
       } else {
         const registered = result.toll_registered;
@@ -1098,10 +1149,159 @@ class CelloParkingCard extends HTMLElement {
           ) +
           roads +
           "<p>הופעה ברשימה אינה מאשרת כיסוי לנסיעה. בדקו את תנאי השירות לפני הנסיעה.</p>" +
+          monthFilter +
           this.chargeList("חיובי כבישי אגרה", result.tolls);
       }
     }
     this.show("שירותי Cello", body, tab === "lots" ? btn("lotSearch", "חיפוש חניון", "magnify", "soft") : "");
+  }
+  checkCheckout(flow) {
+    if (
+      !flow || !this.dialog.open || flow !== this.checkout ||
+      !flow.account || flow.account !== this.account ||
+      !Object.hasOwn(checkoutSections, flow.section) || checkoutSections[flow.section].tab !== this.account.tab ||
+      !ok(this.vehicle) || this.vehicle !== this.account.vehicle || this.otherOwner(this.vehicle) ||
+      this.account.owner !== this.ha.user?.id || this.fleetData?.auth_issue
+    )
+      throw Error(checkoutStale);
+  }
+  async checkoutOptions(section, query = "") {
+    const flow = this.checkout = { account: this.account, section, query, offers: [] };
+    this.checkCheckout(flow);
+    const { vehicle } = flow.account;
+    const title = checkoutSections[section].title;
+    const back = btn("accountBack", "חזרה לשירותים", "chevron-right");
+    let body = `<div class="checkout-head">${icon("car-outline")}${this.vehicleTitle(vehicle)}</div>`;
+    if (section !== "tolls") {
+      if (section === "payment")
+        body += '<p class="checkout-hint">לחיוב לפי מספר הרכב, בחרו את החניון שבו אתם חונים כעת. החיפוש אינו כרוך בתשלום.</p>';
+      body += `<div class="query"><label>שם חניון או כתובת<input type="search" name="checkoutQuery" minlength="2" maxlength="64" autocomplete="off" value="${esc(query)}"></label>
+        ${btn("searchCheckout", "חיפוש", "magnify", "soft")}</div>`;
+      if (query)
+        body += btn("checkoutOptions", section === "payment" ? "חניות פעילות" : "לכל המנויים", checkoutSections[section].icon, "flat", `data-id="${section}"`);
+    }
+    this.show(title, body + '<p role="status">בודק את האפשרויות ב־Cello…</p>', back);
+    const response = await this.read("checkout_options", { vehicle, section, ...(query && { query }) });
+    if (!this.dialog.open || flow !== this.checkout) return;
+    this.checkCheckout(flow);
+    if (!Array.isArray(response?.items)) throw Error("לא ניתן לקרוא את אפשרויות השירות כרגע.");
+    if (!response.items.length)
+      body += `<p class="explain">${{
+        payment: query
+          ? "לא נמצאו חניונים מתאימים. בדקו את התשלום בחניון לפני היציאה."
+          : "אין כרגע חניה זמינה לתשלום ברשימה. אפשר לחפש את החניון לפי שם או כתובת.",
+        subscriptions: query ? "לא נמצאו מנויים מתאימים. נסו שם חניון או כתובת אחרת." : "לא נמצאו מנויים זמינים לרכב הזה.",
+        tolls: "אין כרגע אפשרויות לניהול מנויים לרכב הזה.",
+      }[section]}</p>`;
+    for (const item of response.items) {
+      body += `<article class="checkout-item"><strong>${esc(item.title)}</strong><p>${esc(item.detail)}</p>`;
+      for (const offer of item.offers || []) {
+        if (!hasText(offer?.option_id) || !validCheckout(offer, section)) {
+          body += '<p class="warn">פרטי הפעולה אינם מלאים. יש לבדוק אותם ב־Cello.</p>';
+          continue;
+        }
+        // Keep option and approval tokens out of the rendered markup.
+        const index = flow.offers.push(offer) - 1;
+        const detail = [offer.title !== item.title && esc(offer.title), esc(offer.recurring)].filter(Boolean);
+        const label = `<span class="grow">${esc(offer.label)}${detail.length ? `<small>${detail.join(" · ")}</small>` : ""}</span>`;
+        const price = offer.amount === null ? "" : amount(offer.amount);
+        body += btn("reviewCheckout", label + price + icon("chevron-left"), "", "soft checkout-option", `data-id="${index}"`);
+      }
+      body += "</article>";
+    }
+    this.show(title, body, back);
+  }
+  searchCheckout() {
+    const flow = this.checkout;
+    this.checkCheckout(flow);
+    if (flow.section === "tolls" || flow.review) throw Error(checkoutStale);
+    const query = this.sheet.querySelector("[name=checkoutQuery]").value.trim();
+    if (query.length < 2 || query.length > 64) throw Error("הזינו שם חניון או כתובת באורך 2 עד 64 תווים.");
+    return this.checkoutOptions(flow.section, query);
+  }
+  async reviewCheckout(id) {
+    const flow = this.checkout;
+    this.checkCheckout(flow);
+    const offer = /^(0|[1-9]\d*)$/.test(id) && flow.offers[+id];
+    if (!offer || flow.review) throw Error(checkoutStale);
+    const { vehicle } = flow.account;
+    const started = Date.now();
+    const review = await this.read("request_checkout", { vehicle, option_id: offer.option_id });
+    if (!this.dialog.open || flow !== this.checkout) return;
+    this.checkCheckout(flow);
+    if (
+      !hasText(review?.checkout_id) || review.vehicle !== vehicle || review.section !== flow.section ||
+      !Number.isInteger(review.expires_in) || review.expires_in <= 0 || review.expires_in > 90 ||
+      started + review.expires_in * 1000 <= Date.now() || !validCheckout(review, flow.section) ||
+      ["title", "label", "terms", "amount", "recurring", "terms_url"].some((k) => review[k] !== offer[k])
+    )
+      throw Error(checkoutStale);
+    flow.review = review;
+    flow.expires = started + review.expires_in * 1000;
+    const total = review.amount !== null ? amount(review.amount)
+      : flow.section === "payment" ? "ייקבע ביציאה מהחניון" : "לא נמסר סכום קבוע";
+    this.show(
+      "אישור פעולה ב־Cello",
+      summaryRow("רכב", this.vehicleTitle(vehicle)) +
+        summaryRow("שירות", esc(review.title)) +
+        summaryRow("פעולה", esc(review.label)) +
+        (flow.section !== "payment" && review.amount === null && !review.recurring ? "" : summaryRow("סכום החיוב", total)) +
+        (review.recurring ? summaryRow("תנאי החיוב", esc(review.recurring)) : "") +
+        `<p class="notice">${esc(review.terms)}</p>` +
+        (review.terms_url
+          ? `<a class="terms" href="${esc(review.terms_url)}" target="_blank" rel="noopener noreferrer">לתנאים המלאים${icon("open-in-new")}</a>`
+          : "") +
+        `<label class="line consent"><input type="checkbox" name="acceptCheckout">קראתי את התנאים והם מקובלים עליי</label>
+        <p class="checkout-expiry" aria-live="polite">אישור חד־פעמי בתוקף ל־${review.expires_in} שניות.</p>`,
+      btn("cancelCheckout", "ביטול") +
+        btn("payCheckout", esc(review.label) + (review.amount === null ? "" : " · " + total), "", "primary", "disabled"),
+    );
+  }
+  async cancelCheckout(close = false) {
+    const flow = this.checkout;
+    const review = flow?.review;
+    this.checkout = null;
+    if (review && flow.account.owner === this.ha.user?.id) {
+      try {
+        await this.read("cancel_checkout", { vehicle: review.vehicle, checkout_id: review.checkout_id });
+      } catch {
+        // The single-use server preview expires on its own. Never submit it after cancellation.
+      }
+    }
+    if (!this.dialog.open) return;
+    if (close || !flow || flow.account !== this.account || flow.account.vehicle !== this.vehicle) this.dialog.close();
+    else this.drawAccount();
+  }
+  async payCheckout() {
+    const flow = this.checkout;
+    this.checkCheckout(flow);
+    const review = flow.review;
+    if (!review || Date.now() >= flow.expires) throw Error("האישור פג. יש לבדוק את התנאים מחדש.");
+    if (!this.sheet.querySelector("[name=acceptCheckout]")?.checked) throw Error("יש לאשר את התנאים תחילה.");
+    // Spend the local review before awaiting a response, including on timeout.
+    flow.review = null;
+    flow.offers = [];
+    this.show("אימות מול Cello", '<p role="status">שולח את הבקשה ובודק אם נקלטה…</p>');
+    const { vehicle, checkout_id } = review;
+    let result;
+    try {
+      result = await this.read("confirm_checkout", { vehicle, checkout_id, confirm: true, accept_terms: true });
+    } catch {
+      // A lost response cannot establish whether a charge or registration went through.
+    }
+    if (!this.dialog.open || flow !== this.checkout) return;
+    const verified = result?.verified === true && (result.vehicle == null || result.vehicle === vehicle);
+    this.show(
+      verified ? "הפעולה אומתה מול Cello" : "הפעולה לא אומתה",
+      summaryRow("רכב", this.vehicleTitle(vehicle)) +
+        summaryRow(esc(review.label), esc(review.title)) +
+        (review.amount === null ? "" : summaryRow("הסכום שאושר", amount(review.amount))) +
+        (hasText(result?.message) ? `<p class="explain">${esc(result.message)}</p>` : "") +
+        (verified ? "" : '<p class="notice" role="alert">ייתכן שהבקשה נקלטה. בדקו את המצב ב־Cello לפני כל פעולה נוספת.</p>'),
+      vehicle === this.vehicle
+        ? btn("refreshAccount", "רענון שירותי Cello", "refresh", "primary")
+        : btn("close", "סגירה"),
+    );
   }
   async searchLots(submit) {
     const query = submit ? this.sheet.querySelector("[name=lotQuery]").value.trim() : "";
@@ -1395,6 +1595,7 @@ class CelloParkingCard extends HTMLElement {
     );
   }
   show(title, html, actions = "") {
+    clearTimeout(this.checkoutTimer);
     this.sheet.innerHTML = `<div class="sheet-head"><h2 id="sheet-title">${title}</h2>${btn("close", "", "close", "square", 'aria-label="סגירה"')}</div>
       <div class="scroll">${html}<p class="error notice" role="alert" hidden></p></div>
       ${actions ? `<footer>${actions}</footer>` : ""}`;
@@ -1403,8 +1604,22 @@ class CelloParkingCard extends HTMLElement {
       'footer [data-do^="pay"],footer [data-do^="save"],footer [data-do="remove"],footer [data-do="enable"],footer [data-do="disable"],footer [data-do^="detect"],footer [data-do="removeFavorite"]',
     )) {
       button.disabled = true;
+      if (button.dataset.do === "payCheckout") {
+        const consent = this.sheet.querySelector("[name=acceptCheckout]");
+        const expiry = this.sheet.querySelector(".checkout-expiry");
+        this.checkoutTimer = setTimeout(() => {
+          consent.disabled = true;
+          consent.checked = false;
+          button.disabled = true;
+          expiry.textContent = "האישור פג. חזרו לרשימת השירותים ובחרו מחדש.";
+          expiry.classList.add("warn");
+        }, Math.max(0, this.checkout.expires - Date.now()));
+      }
       setTimeout(() => {
-        button.disabled = false;
+        if (button.dataset.do === "payCheckout") {
+          button.dataset.ready = "true";
+          button.disabled = !this.sheet.querySelector("[name=acceptCheckout]")?.checked;
+        } else button.disabled = false;
       }, 700);
     }
     if (!this.dialog.open) this.dialog.showModal();
@@ -1723,7 +1938,12 @@ class CelloParkingCard extends HTMLElement {
     this.sheet.querySelector(".scroll").scrollTop = savedScroll || 0;
   }
   async change(el) {
-    if (["lotQuery", "accountMonth"].includes(el.name)) return;
+    if (["lotQuery", "accountMonth", "checkoutQuery"].includes(el.name)) return;
+    if (el.name === "acceptCheckout") {
+      const button = this.sheet.querySelector('[data-do="payCheckout"]');
+      if (button) button.disabled = button.dataset.ready !== "true" || !el.checked;
+      return;
+    }
     if (el.name === "favorite") return this.chooseFavorite(el.value);
     if (["dailyCap", "monthlyCap", "reportFrom", "reportTo"].includes(el.name)) return;
     const d = this.draft;
@@ -2004,6 +2224,7 @@ class CelloParkingCard extends HTMLElement {
     const p = this.plans.find((item) => item.plan_id === id);
     switch (key) {
       case "close":
+        if (this.checkout?.review) return this.cancelCheckout(true);
         this.dialog.close();
         return;
       case "fleet":
@@ -2049,6 +2270,18 @@ class CelloParkingCard extends HTMLElement {
         return this.drawAccount();
       case "accountBack":
         return this.drawAccount();
+      case "refreshAccount":
+        return this.loadAccount(false, true);
+      case "checkoutOptions":
+        return this.checkoutOptions(id);
+      case "searchCheckout":
+        return this.searchCheckout();
+      case "reviewCheckout":
+        return this.reviewCheckout(id);
+      case "cancelCheckout":
+        return this.cancelCheckout();
+      case "payCheckout":
+        return this.payCheckout();
       case "getReport":
       case "getInvoice":
         return this.prepareDocument(key === "getInvoice", id);
@@ -2543,6 +2776,9 @@ details{padding-top:4px;border-top:1px solid var(--line)}summary{padding:12px 0;
 .query{display:flex;gap:10px;align-items:flex-end;margin-bottom:14px}.query label{flex:1}.scroll .query label{margin:0}.periods button small{font-weight:400;margin-top:2px;font-size:12px}
 .expense-summary .totals{flex-wrap:wrap}.expense-summary .totals b{font-size:clamp(25px,8vw,34px)}
 .bill{padding:12px 0}.bill+.bill{border-top:1px solid var(--line)}.bill .flat{flex:none}.bill>span{color:var(--accent);font-size:13px}
+.checkout-head,.terms{display:flex;align-items:center;gap:8px;font-weight:600;color:var(--accent)}.checkout-head,.checkout-hint{margin-bottom:12px}.checkout-head+.ledger{margin:0 0 16px}
+.checkout-item p{white-space:pre-wrap}.checkout-option{width:100%;text-align:start;justify-content:flex-start;margin-top:10px;min-height:48px}.checkout-option small{margin-top:3px;font-weight:400;color:var(--ink)}.checkout-option bdi,footer bdi{white-space:nowrap}
+.terms{min-height:44px;width:fit-content}.terms ha-icon{--mdc-icon-size:17px}.scroll label.consent{margin:10px 0 4px}.billing{margin:20px 0 0;padding-top:16px;border-top:1px solid var(--line)}.billing+.expense-date{border:0;padding-top:0}
 .file{display:flex;flex:1;justify-content:center;align-items:center;gap:8px;padding:10px;background:var(--soft);border-radius:12px;color:var(--accent);font-weight:600;text-decoration:none;min-height:44px}
 .file:focus-visible{outline:3px solid var(--accent);outline-offset:2px}.file:hover{text-decoration:underline}
 @container (max-width:920px){.grid,.column{gap:16px}section{padding:18px}.head{gap:9px}h2{font-size:18px}.head .soft{padding:8px;font-size:13px}}

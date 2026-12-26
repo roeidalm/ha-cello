@@ -46,6 +46,10 @@ EXTENSION_REASONS = {
 }
 # Strict allowlist. Never persist an exception message, service arguments or identifiers.
 EVENTS = {
+    "payment_verified": ("ok", "אישור התשלום בחניון אומת ב־Cello"),
+    "subscriptions_verified": ("ok", "השינוי במנוי החניון אומת ב־Cello"),
+    "tolls_verified": ("ok", "השינוי ברישום לכבישי אגרה אומת ב־Cello"),
+    "checkout_unknown": ("error", "פעולה בחניונים או באגרות לא אומתה. בדקו ב־Cello לפני פעולה נוספת."),
     "start_tariff_unverified": ("error", TARIFF_WARNING),
     "vehicle_add": ("ok", "הוספת רכב אומתה ב־Cello"),
     "vehicle_rename": ("ok", "שינוי כינוי אומת ב־Cello"),

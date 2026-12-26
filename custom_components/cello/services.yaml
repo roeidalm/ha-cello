@@ -444,6 +444,78 @@ account_report:
       required: true
       selector:
         text: {}
+checkout_options:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    section:
+      required: true
+      selector:
+        select:
+          translation_key: checkout_section
+          options:
+            - payment
+            - subscriptions
+            - tolls
+    query:
+      selector:
+        text: {}
+request_checkout:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    option_id:
+      required: true
+      selector:
+        text: {}
+cancel_checkout:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    checkout_id:
+      required: true
+      selector:
+        text: {}
+confirm_checkout:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
+    checkout_id:
+      required: true
+      selector:
+        text: {}
+    accept_terms:
+      required: true
+      selector:
+        boolean: {}
+    confirm:
+      required: true
+      selector:
+        boolean: {}
 download_document:
   fields:
     config_entry_id:
