@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import voluptuous as vol
+from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
@@ -55,21 +56,61 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         from homeassistant.components.frontend import add_extra_js_url
         from homeassistant.components.http import StaticPathConfig
 
-        url = "/cello-static/cello-card.js"
-        path = Path(__file__).with_name("cello-card.js")
-        await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), False)])
-        add_extra_js_url(hass, f"{url}?v=0.8.0")
+        files = ("cello-card.js", "ticket-reader.js", "zxing.js", "ticket-licenses.txt")
+        await hass.http.async_register_static_paths(
+            [
+                StaticPathConfig(f"/cello-static/{name}", str(Path(__file__).with_name(name)), False)
+                for name in files
+            ]
+        )
+        add_extra_js_url(hass, "/cello-static/cello-card.js?v=0.8.1")
 
-    def coordinator(call: ServiceCall) -> CelloCoordinator:
+    def coordinator(data) -> CelloCoordinator:
         entries = [
             e
             for e in hass.config_entries.async_entries(DOMAIN)
             if e.state is ConfigEntryState.LOADED
-            and ("config_entry_id" not in call.data or e.entry_id == call.data["config_entry_id"])
+            and ("config_entry_id" not in data or e.entry_id == data["config_entry_id"])
         ]
         if len(entries) != 1:
             raise ServiceValidationError("Select one loaded Cello account using config_entry_id")
         return entries[0].runtime_data
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "cello/review_ticket",
+            **ACCOUNT,
+            vol.Required("vehicle"): str,
+            vol.Required("option_id"): vol.All(str, vol.Length(min=32, max=32)),
+            # Validate after popping the value. HA includes rejected field values in schema errors.
+            vol.Required("code"): object,
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def review_ticket(hass, connection, msg):
+        """Bind a code to a temporary review. No ticket reaches Cello on this path."""
+        request_id = msg["id"]
+        code = msg.pop("code")
+        try:
+            runtime = coordinator(msg)
+            if not connection.user.is_active:
+                raise ServiceValidationError("Inactive user")
+            result = await runtime.checkout.review_ticket(
+                connection.user.id, msg["vehicle"], msg["option_id"], code
+            )
+        except AuthError:
+            await runtime.journal.failed(auth=True)
+            runtime.entry.async_start_reauth(hass)
+            connection.send_error(request_id, "auth_required", "יש להתחבר מחדש ל־Cello.")
+        except (HomeAssistantError, CelloError, OSError):
+            connection.send_error(
+                request_id, "invalid_review", "הכרטיס או פרטי החניון לא אומתו. לא נשלחה בקשת תשלום."
+            )
+        else:
+            connection.send_result(request_id, result)
+
+    websocket_api.async_register_command(hass, review_ticket)
 
     async def handle(call: ServiceCall) -> dict:
         data = call.data
@@ -83,7 +124,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             if data["city"] not in catalog:
                 raise ServiceValidationError("Unknown public tariff city")
             return {"zones": catalog[data["city"]]}
-        runtime = coordinator(call)
+        runtime = coordinator(data)
         if call.service in DASHBOARD_SERVICES:
             return await handle_dashboard(runtime, call)
         if call.service in SIMULATION:

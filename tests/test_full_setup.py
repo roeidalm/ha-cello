@@ -1,5 +1,7 @@
 """Load the packaged platforms and drive the actual HA service registry offline."""
 
+import asyncio
+import json
 from dataclasses import replace
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -11,7 +13,9 @@ import yaml
 from homeassistant import loader
 from homeassistant.auth.const import GROUP_ID_ADMIN
 from homeassistant.bootstrap import async_from_config_dict
+from homeassistant.components.websocket_api import ActiveConnection
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EVENT_CALL_SERVICE
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 
@@ -482,7 +486,7 @@ async def _check_dashboard(hass, client, owner, action):
         await action("preferences", context=owner, vehicle="unregistered")
     with pytest.raises(vol.Invalid):
         await action("set_limits", context=owner, **{**caps, "confirm": False})
-    await _check_checkout(action, client, owner)
+    await _check_checkout(hass, action, client, owner, member)
     saved = await action("save_favorite", context=owner, **place)
     assert saved["favorites"][0]["zone"] == "חוף"
     assert (await action("set_limits", context=owner, **caps))["monthly"] == 100
@@ -679,7 +683,56 @@ async def _check_planner(hass, entry, client, owner, action):
         assert (await action("list_plans", context=owner))["plans"] == []
 
 
-async def _check_checkout(action, client, owner):
+async def _check_ticket_review(hass, action, owner, member, kind, code):
+    """Dispatch through HA's actual command schema and admin guard, without a network socket."""
+    admin = await hass.auth.async_get_user(owner.user_id)
+    args = {"vehicle": VEHICLE, "context": owner}
+    data = await action("checkout_options", **args, section="payment", query="חניון")
+    [choice] = data["items"][0]["offers"]
+    assert choice["ticket_type"] == kind
+    fields = {"type": "cello/review_ticket", "vehicle": VEHICLE, "option_id": choice["option_id"]}
+
+    async def dispatch(user, **params):
+        reply = hass.loop.create_future()
+        connection = ActiveConnection(Mock(), hass, reply.set_result, user, Mock(id="synthetic"))
+        try:
+            connection.async_handle({"id": 1, **fields, **params})
+            async with asyncio.timeout(5):
+                raw = await reply
+            message = raw if isinstance(raw, dict) else json.loads(raw)
+            assert message["id"] == 1 and message["type"] == "result"
+            assert code not in repr(message)
+            return message
+        finally:
+            connection.async_handle_close()
+
+    for invalid in ({}, {"code": code, "confirm": True}):
+        assert (await dispatch(admin, **invalid))["error"]["code"] == "invalid_format"
+    assert (await dispatch(member, code=code))["error"]["code"] == "unauthorized"
+    for change in (
+        {"vehicle": "12340000"},
+        {"config_entry_id": "unknown"},
+        {"code": "bad code"},
+        {"code": "12"},
+        {"code": 1234},
+        {"code": code * 120},
+    ):
+        assert (await dispatch(admin, **({"code": code} | change)))["error"]["code"] == "invalid_review"
+    with pytest.raises(ServiceValidationError):
+        await action("request_checkout", **args, option_id=choice["option_id"])
+    result = await dispatch(admin, code=code)
+    assert result["success"]
+    review = result["result"]
+    assert review["ticket_type"] == kind and review["vehicle"] == VEHICLE
+    assert review["ticket_suffix"] == (code[-4:] if len(code) >= 8 else code[-2:])
+    assert review["expires_in"] == 90 and "code" not in review
+    assert await action("cancel_checkout", **args, checkout_id=review["checkout_id"]) == {"cancelled": True}
+    assert (await dispatch(admin, code=code))["error"]["code"] == "invalid_review"
+    with pytest.raises(ServiceValidationError):
+        await action("cancel_checkout", **args, checkout_id=review["checkout_id"])
+
+
+async def _check_checkout(hass, action, client, owner, member):
     """Exercise the real HA service registry with a synthetic lot and strictly fake transport."""
     submitted = []
     lot = {"ID": 5, "Name": "חניון", "Address": "כתובת", "ConfirmationType": 9, "Status": None}
@@ -711,9 +764,24 @@ async def _check_checkout(action, client, owner):
 
     owner_args = {"vehicle": VEHICLE, "context": owner}
     with (
-        patch.object(client, "_request", new=AsyncMock(side_effect=fake)),
+        patch.object(client, "_request", new=AsyncMock(side_effect=fake)) as transport,
         patch.object(client, "customer_id", new="22", create=True),
     ):
+        events = []
+        unsubscribe = hass.bus.async_listen(EVENT_CALL_SERVICE, events.append)
+        try:
+            for method, kind, code in (
+                (3, "qr", "https://scan.example.invalid/t/0099"),
+                (7, "barcode", "00X67"),
+            ):
+                lot["ConfirmationType"] = method
+                await _check_ticket_review(hass, action, owner, member, kind, code)
+                await hass.async_block_till_done()
+                assert events and code not in repr([event.data for event in events])
+                assert code not in repr(transport.await_args_list) and not submitted
+        finally:
+            unsubscribe()
+        lot["ConfirmationType"] = 9
         for dismiss in (True, False):
             data = await action("checkout_options", **owner_args, section="payment", query="חניון")
             [choice] = data["items"][0]["offers"]

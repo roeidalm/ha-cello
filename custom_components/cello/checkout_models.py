@@ -14,6 +14,14 @@ class Offer:
     recurring: str = ""
     terms_url: str = ""
 
+    @property
+    def ticket_type(self) -> str | None:
+        return {"lot_qr": "qr", "lot_barcode": "barcode"}.get(self.action)
+
+    @property
+    def auto_renewal(self) -> bool:
+        return self.action == "lot_auto_on"
+
     def public(self) -> dict:
         """Keep provider parameters server-side, including ticket and transaction identifiers."""
         return {
@@ -23,6 +31,8 @@ class Offer:
             "amount": self.amount,
             "recurring": self.recurring,
             "terms_url": self.terms_url,
+            **({"ticket_type": self.ticket_type} if self.ticket_type else {}),
+            **({"auto_renewal": True} if self.auto_renewal else {}),
         }
 
 

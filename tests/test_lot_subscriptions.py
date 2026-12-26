@@ -365,3 +365,194 @@ async def test_notification_for_other_member_cannot_approve_removal(client):
     with pytest.raises(CelloError):
         await execute(client, OTHER, offer)
     assert not client.changes
+
+
+@pytest.fixture
+def eligible(client):
+    client.existing = [dict(PASS, Created="01-01-2020", Remain=5)]
+    client.plans[0]["Subscriptions"][0]["EnableAutoRenewal"] = True
+    return client
+
+
+async def test_enable_renewal_is_a_separate_consent_with_current_total_not_due_now(eligible):
+    offers = await actions(eligible)
+    assert set(offers) == {"lot_cancel", "lot_auto_on"}
+    offer = offers["lot_auto_on"]
+    assert offer.public()["auto_renewal"] is True
+    assert "auto_renewal" not in offers["lot_cancel"].public()
+    assert offer.amount is None and offer.terms_url == "https://www.cello-app.com/pl_sub/"
+    assert all(word in offer.terms for word in ("לפי זמינות", "מנוי מוגבל", "21.25", "0.55", "עד כיבוי"))
+    assert all(word in offer.recurring for word in ("21.80", "חיוב חוזר", "בכל חידוש", "כיום"))
+    eligible.updated = [dict(eligible.existing[0], AutoRenewal=True)]
+    assert await execute(eligible, CAR, offer)
+    assert eligible.changes == [
+        (ROOT + "AutoRenewal", None, {"subscriptionTransactionID": PASS["ID"], "autoRenewal": "true"})
+    ]
+    eligible._request.assert_awaited_with(ROOT + "GetExistingSubscriptions", fresh=True)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(AutoRenewal=True),
+        dict(AutoRenewal=None),
+        dict(AutoRenewal="false"),
+        dict(AutoRenewal=0),
+        dict(Status=2),
+        dict(Status=0),
+        dict(Cars=[OTHER]),
+        dict(SubscriptionDefinitionID=12),
+        dict(ParkingLotID=50),
+        dict(ParkingLotName="אחר"),
+        dict(MaxCars=1),
+        dict(Remain=0),
+        dict(Original=21),
+        dict(ExpirationDate="31-12-2019"),
+        dict(ExpirationDate="bad"),
+        dict(Created="31-12-2099"),
+        dict(Created="bad"),
+    ],
+)
+async def test_auto_renewal_requires_an_eligible_matching_active_pass(eligible, change):
+    eligible.existing[0].update(change)
+    assert "lot_auto_on" not in await actions(eligible)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(EnableAutoRenewal=False),
+        dict(EnableAutoRenewal=None),
+        dict(EnableAutoRenewal=1),
+        dict(EnableAutoRenewal="true"),
+        dict(Entries=19),
+        dict(Entries=True),
+        dict(MaxCars=4),
+        dict(Type=9),
+        dict(Price=0),
+        dict(Price=-12),
+        dict(Price=True),
+        dict(Commission=None),
+        dict(Commission=0.333),
+        dict(Disclaimer=""),
+        dict(Title=""),
+        dict(Desc=None),
+        dict(ID=9),
+    ],
+)
+async def test_missing_or_mismatched_renewal_quote_remains_read_only_for_enable(eligible, change):
+    eligible.plans[0]["Subscriptions"][0].update(change)
+    assert set(await actions(eligible)) == {"lot_cancel"}
+
+
+@pytest.mark.parametrize(
+    "reason", ["ambiguous", "active", "busy_member", "disabled", "missing", "unsupported"]
+)
+async def test_renewal_rechecks_eligibility_of_all_involved_vehicles(eligible, reason):
+    eligible.existing[0]["Cars"] = [CAR, OTHER]
+    assert set((await actions(eligible))["lot_auto_on"].payload["vehicles"]) == {CAR, OTHER}
+    if reason == "ambiguous":
+        eligible.plans[0]["Subscriptions"].append(dict(PLAN))
+    elif reason == "active":
+        eligible.active = [{"CarNumber": CAR}]
+    elif reason == "busy_member":
+        eligible.active = [{"CarNumber": OTHER}]
+    elif reason == "disabled":
+        eligible.settings["ServiceStatus"] = False
+    elif reason == "missing":
+        eligible.plans = CelloError()
+    else:
+        eligible.lots[0]["HasSubscriptions"] = False
+    assert "lot_auto_on" not in await actions(eligible)
+
+
+@pytest.mark.parametrize(
+    "field,new", [("Price", 19.45), ("Commission", 1.05), ("Title", "אחר"), ("Disclaimer", "אחר")]
+)
+async def test_refreshed_quote_differs_when_renewal_terms_change(eligible, field, new):
+    old = (await actions(eligible))["lot_auto_on"]
+    eligible.plans[0]["Subscriptions"][0][field] = new
+    assert (await actions(eligible))["lot_auto_on"] != old
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(AutoRenewal=False),
+        dict(AutoRenewal=None),
+        dict(AutoRenewal=1),
+        dict(Cars=[OTHER]),
+        dict(Status=2),
+        dict(SubscriptionDefinitionID=12),
+        dict(ParkingLotID=8),
+        dict(ID=500),
+        dict(ExpirationDate="01-06-2099"),
+        dict(Created="01-01-2024"),
+        dict(MaxCars=4),
+        dict(Remain=20),
+    ],
+)
+async def test_renewal_must_be_confirmed_on_same_unchanged_pass(eligible, change):
+    offer = (await actions(eligible))["lot_auto_on"]
+    after = dict(eligible.existing[0], AutoRenewal=True)
+    after.update(change)
+    eligible.updated = [after]
+    assert not await execute(eligible, CAR, offer)
+    assert len(eligible.changes) == 1
+
+
+async def test_renewal_never_replays_a_lost_acknowledgement(eligible):
+    offer = (await actions(eligible))["lot_auto_on"]
+    eligible.updated = TimeoutError()
+    assert not await execute(eligible, CAR, offer)
+    eligible._request.assert_awaited_with(ROOT + "GetExistingSubscriptions", fresh=True)
+    assert len(eligible.changes) == 1
+
+
+async def test_renewal_cannot_reuse_another_choice_or_bypass_charge_disclosure(eligible):
+    options_by_action = await actions(eligible)
+    on = options_by_action["lot_auto_on"]
+    cancel = options_by_action["lot_cancel"]
+    for invalid in (
+        replace(cancel, action="lot_auto_on"),
+        replace(on, action="lot_auto_off"),
+        replace(on, recurring=""),
+        replace(on, terms_url=""),
+        replace(on, amount=5),
+    ):
+        with pytest.raises(CelloError):
+            await execute(eligible, CAR, invalid)
+    assert not eligible.changes
+
+
+async def test_unknown_expiry_does_not_invent_a_renewal_date(eligible):
+    eligible.existing[0].pop("ExpirationDate")
+    offer = (await actions(eligible))["lot_auto_on"]
+    assert "2099" not in offer.terms and "2099" not in offer.recurring
+
+
+async def test_a_new_pass_with_optional_future_charges_cannot_auto_enroll(eligible):
+    eligible.existing = []
+    assert not await actions(eligible)
+
+
+async def test_conflicting_membership_for_shared_vehicle_cannot_auto_renew(eligible):
+    eligible.existing[0]["Cars"] = [CAR, OTHER]
+    eligible.existing.append(dict(PASS, ID=89, Cars=[OTHER], AutoRenewal=True))
+    assert "lot_auto_on" not in await actions(eligible)
+
+
+async def test_lost_feature_flag_does_not_prevent_switching_an_existing_renewal_off(eligible):
+    eligible.existing[0]["AutoRenewal"] = True
+    eligible.plans = CelloError()
+    offers = await actions(eligible)
+    assert "lot_auto_off" in offers and "lot_auto_on" not in offers
+    assert "auto_renewal" not in offers["lot_auto_off"].public()
+
+
+async def test_reconfirming_terms_from_provider_is_never_automatic(eligible):
+    offer = (await actions(eligible))["lot_auto_on"]
+    eligible.reply = {"Status": 200, "ConfirmCode": "sample"}
+    eligible.updated = [dict(eligible.existing[0], AutoRenewal=True)]
+    assert not await execute(eligible, CAR, offer)
+    assert len(eligible.changes) == 1

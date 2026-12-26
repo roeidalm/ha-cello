@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -37,6 +38,7 @@ CHECKOUT_SERVICES = {
         **_APPROVAL,
         vol.Required("confirm"): vol.All(bool, vol.IsTrue()),
         vol.Required("accept_terms"): vol.All(bool, vol.IsTrue()),
+        vol.Optional("accept_renewal"): vol.All(bool, vol.IsTrue()),
     },
 }
 _STALE = "הבחירה פגה או שהפרטים השתנו. פתחו מחדש את פרטי השירות."
@@ -56,6 +58,7 @@ class _Selection:
     query: str
     offer: Offer
     deadline: float
+    ticket: str | None = field(default=None, repr=False)
 
     @property
     def cars(self) -> tuple[str, ...]:
@@ -70,6 +73,7 @@ class Checkout:
         self._options: dict[str, dict[str, _Selection]] = {}
         self._reviews: dict[str, tuple[str, _Selection]] = {}
         self._cooldown: dict[tuple[str, str], float] = {}
+        self._tickets: dict[bytes, float] = {}
         self._lock = asyncio.Lock()
         self._closed = False
 
@@ -77,6 +81,7 @@ class Checkout:
         self._closed = True
         self._options.clear()
         self._reviews.clear()
+        self._tickets.clear()
 
     def _available(self, owner: str, vehicle: str) -> None:
         if (
@@ -92,6 +97,8 @@ class Checkout:
     def _check(self, owner: str, target: _Selection) -> None:
         if target.vehicle not in target.cars or monotonic() >= target.deadline:
             raise ServiceValidationError(_STALE)
+        if target.ticket and self._tickets.get(sha256(target.ticket.encode()).digest(), 0) > monotonic():
+            raise ServiceValidationError(_BUSY)
         for car in target.cars:
             self._available(owner, car)
             if car in self.c._changing or self._cooldown.get((target.section, car), 0) > monotonic():
@@ -141,6 +148,43 @@ class Checkout:
         self._options[owner] = choices
         return {"items": public}
 
+    async def review_ticket(self, owner: str, vehicle: str, option_id: str, code: str) -> dict:
+        """Receive a scan on a private WebSocket message, never via HA service events."""
+        async with self._lock:
+            if not owner or not lot_payment.valid_ticket(code):
+                raise ServiceValidationError("לא ניתן לקרוא את קוד הכרטיס.")
+            return await self._review(owner, vehicle, option_id, code)
+
+    async def _review(
+        self, owner: str, vehicle: str, option_id: str, code: str | None = None
+    ) -> dict:
+        choice = self._options.get(owner, {}).get(option_id)
+        if not choice or choice.vehicle != vehicle or bool(choice.offer.ticket_type) != (code is not None):
+            raise ServiceValidationError(_STALE)
+        self._options.pop(owner)
+        selected = replace(choice, ticket=code)
+        await self._revalidate(owner, selected)
+        key = uuid4().hex
+        self._reviews[owner] = key, replace(selected, deadline=monotonic() + _REVIEW_SECONDS)
+        # Retain only the review ID in the expiry callback, never the actual ticket.
+        asyncio.get_running_loop().call_later(_REVIEW_SECONDS, self._expire, owner, key)
+        return {
+            "checkout_id": key,
+            "expires_in": _REVIEW_SECONDS,
+            "vehicle": vehicle,
+            "section": selected.section,
+            **choice.offer.public(),
+            **({"ticket_suffix": code[-4:] if len(code) >= 8 else code[-2:]} if code else {}),
+        }
+
+    def _expire(self, owner: str, key: str) -> None:
+        if (review := self._reviews.get(owner)) and review[0] == key:
+            self._reviews.pop(owner)
+
+    def _forget_ticket(self, digest: bytes, deadline: float) -> None:
+        if self._tickets.get(digest) == deadline:
+            self._tickets.pop(digest)
+
     async def _submit(self, owner: str, target: _Selection) -> dict:
         await self._revalidate(owner, target)
         c = self.c
@@ -152,7 +196,15 @@ class Checkout:
         verified = False
         try:
             provider = _PROVIDERS[target.section]
-            verified = await provider.execute(c.client, target.vehicle, target.offer) is True
+            if target.ticket is not None:
+                digest = sha256(target.ticket.encode()).digest()
+                deadline = self._tickets[digest] = monotonic() + 300
+                asyncio.get_running_loop().call_later(300, self._forget_ticket, digest, deadline)
+                verified = await lot_payment.execute(
+                    c.client, target.vehicle, target.offer, ticket_code=target.ticket
+                ) is True
+            else:
+                verified = await provider.execute(c.client, target.vehicle, target.offer) is True
         except AuthError:
             raise
         except (CelloError, OSError):
@@ -179,32 +231,17 @@ class Checkout:
             if call.service == "checkout_options":
                 return await self._list(owner, vehicle, data["section"], data.get("query", ""))
             if call.service == "request_checkout":
-                choice = self._options.get(owner, {}).get(data["option_id"])
-                if not choice or choice.vehicle != vehicle:
-                    raise ServiceValidationError(_STALE)
-                self._options.pop(owner)
-                await self._revalidate(owner, choice)
-                key = uuid4().hex
-                self._reviews[owner] = (
-                    key,
-                    _Selection(
-                        vehicle, choice.section, choice.query, choice.offer, monotonic() + _REVIEW_SECONDS
-                    ),
-                )
-                return {
-                    "checkout_id": key,
-                    "expires_in": _REVIEW_SECONDS,
-                    "vehicle": vehicle,
-                    "section": choice.section,
-                    **choice.offer.public(),
-                }
+                return await self._review(owner, vehicle, data["option_id"])
             if (
                 call.service != "confirm_checkout"
                 or data.get("confirm") is not True
                 or data.get("accept_terms") is not True
             ):
                 raise ServiceValidationError(_STALE)
-            return await self._submit(owner, self._consume(owner, vehicle, data["checkout_id"]))
+            choice = self._consume(owner, vehicle, data["checkout_id"])
+            if choice.offer.auto_renewal != (data.get("accept_renewal") is True):
+                raise ServiceValidationError("חידוש אוטומטי דורש אישור נפרד לחיובים עתידיים.")
+            return await self._submit(owner, choice)
 
     def _consume(self, owner: str, vehicle: str, key: str) -> _Selection:
         review = self._reviews.get(owner)

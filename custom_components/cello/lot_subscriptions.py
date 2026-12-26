@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
-from .api import AuthError, CelloClient, CelloError, _rows
+from .account import _document_date
+from .api import ISRAEL, AuthError, CelloClient, CelloError, _rows
 from .checkout_models import Item, Offer
 from .vehicles_api import normalize_vehicle
 
@@ -14,6 +16,7 @@ _ROOT = "ParkingLotSubscriptions/"
 _TERMS = "https://www.cello-app.com/pl_sub/"
 _INVALID = "פרטי המנוי שהתקבלו מ־Cello חסרים או אינם חד־משמעיים."
 _STATE = {0: "ממתין לאישור", 1: "פעיל", 2: "ממתין לביטול"}
+type _Plans = dict[tuple[int, int], tuple[dict, dict]]
 
 
 def _number(value, *, minimum=1) -> int:
@@ -88,8 +91,68 @@ async def _passes(client: CelloClient) -> dict[int, tuple[_Pass, dict]]:
     return result
 
 
+def _renewal(
+    vehicle: str, current: _Pass, row: dict, title: str, detail: str, before: tuple[int, ...], plans: _Plans
+) -> Offer | None:
+    """A disabled per-pass switch is not evidence that this plan permits future charges."""
+    pair = plans.get((current.lot, current.plan))
+    if not pair or current.auto is not False or current.status != 1 or vehicle not in current.vehicles:
+        return None
+    lot, plan = pair
+    today = datetime.now(ISRAEL).date().isoformat()
+    expiry = _document_date(row.get("ExpirationDate"))
+    created = _document_date(row.get("Created"))
+    entries = _number(plan["Entries"]) if plan.get("Entries") is not None else None
+    if (
+        plan.get("EnableAutoRenewal") is not True
+        or lot.get("HasSubscriptions") is not True
+        or _number(plan.get("Type"), minimum=0) != 0
+        or _text(lot.get("Name")) != _text(row.get("ParkingLotName"))
+        or entries != current.entries
+        or current.remaining == 0
+        or _number(plan.get("MaxCars")) != _number(row.get("MaxCars"))
+        or len(current.vehicles) > row["MaxCars"]
+        or (row.get("ExpirationDate") is not None and (not expiry or expiry <= today))
+        or (row.get("Created") is not None and (not created or created > today))
+    ):
+        return None
+    price, fee = _money(plan.get("Price")), _money(plan.get("Commission"))
+    name, desc, disclaimer = (_text(plan.get(k)) for k in ("Title", "Desc", "Disclaimer"))
+    if not price:
+        return None
+    # The current catalog is a reference. The expiry date is not a guaranteed billing date.
+    terms = (
+        f"{detail}. {name}. {desc}. {disclaimer}. "
+        f"המחיר הנוכחי הוא {price:.2f} ₪ בתוספת עמלה של {fee:.2f} ₪. המחיר עשוי להשתנות. "
+        "האישור חל על כל רכבי המנוי. Cello תקבע את מועדי החיוב. "
+        "החיובים יימשכו עד כיבוי החידוש, ללא אישור נוסף מ־Home Assistant. "
+        "אין החזר על כניסות שלא נוצלו."
+    )
+    recurring = (
+        "חיוב חוזר במועדים ובמחיר שתקבע Cello בכל חידוש. "
+        f"להשוואה, המחיר כיום הוא {price + fee:.2f} ₪ כולל עמלה."
+    )
+    payload = {
+        "selected": vehicle,
+        "vehicles": current.vehicles,
+        "member": current,
+        "before": before,
+        "expires": expiry,
+        "created": created,
+        "limit": row["MaxCars"],
+        "renew": True,
+    }
+    return Offer("lot_auto_on", "הפעלת חידוש אוטומטי", title, terms, None, payload, recurring, _TERMS)
+
+
 def _management(
-    vehicle: str, current: _Pass, row: dict, busy: set[str], enrolled: set[int], before: tuple[int, ...]
+    vehicle: str,
+    current: _Pass,
+    row: dict,
+    busy: set[str],
+    enrolled: set[int],
+    before: tuple[int, ...],
+    plans: _Plans,
 ) -> Item | None:
     cars = current.vehicles
     included = vehicle in cars
@@ -131,6 +194,13 @@ def _management(
     if included:
         if current.auto is True:
             add("lot_auto_off", "כיבוי חידוש אוטומטי", "הבקשה חלה על החידוש הבא לכל רכבי המנוי.")
+        elif current.auto is False:
+            try:
+                renewal = _renewal(vehicle, current, row, title, detail, before, plans)
+            except CelloError:
+                renewal = None
+            if renewal:
+                actions.append(renewal)
         if len(cars) > 1:
             add("lot_car_remove", "הסרת הרכב מהמנוי", "הרכב שנבחר יאבד את הזכאות במנוי הזה.")
         if row.get("EnableCancellation") is True:
@@ -179,14 +249,16 @@ def _purchase(vehicle: str, lot: dict, plan: dict, before: tuple[int, ...]) -> I
     return Item(title, detail, (offer,))
 
 
-async def _catalog(client: CelloClient, vehicle: str, enrolled: set[int], before: tuple[int, ...]):
+async def _catalog(
+    client: CelloClient, vehicle: str, enrolled: set[int], before: tuple[int, ...]
+) -> tuple[list[Item], _Plans]:
     settings = (await client._request("AccountSettings/GetServices", fresh=True)).get("Settings")
     if (
         not isinstance(settings, dict)
         or settings.get("ServiceStatus") is not True
         or settings.get("ParkingLotsService") is not True
     ):
-        return [Item("מנויים לרכישה", "לא ניתן לאמת ששירות החניונים פעיל בחשבון.")]
+        return [Item("מנויים לרכישה", "לא ניתן לאמת ששירות החניונים פעיל בחשבון.")], {}
     doc = await client._request(_ROOT + "Get", fresh=True)
     lots = _rows(doc, "ParkingLots")
     ids = [_number(row.get("ParkingLotID")) for row in lots]
@@ -196,14 +268,17 @@ async def _catalog(client: CelloClient, vehicle: str, enrolled: set[int], before
     if len(set(definitions)) != len(definitions) or len(set(ids)) != len(ids) or len(ids) > 200:
         raise CelloError(_INVALID)
     if not ids:
-        return []
+        return [], {}
     names = await client._request("ParkingLot/GetByIds", params={"ids": ",".join(map(str, ids))}, fresh=True)
     lookup = {_number(row.get("ID")): row for row in _rows(names, "ParkingLots")}
     if set(lookup) != set(ids) or len(lookup) != len(names["ParkingLots"]):
         raise CelloError(_INVALID)
     result = []
+    enrolled_plans: _Plans = {}
     for lot_id, group in zip(ids, plans, strict=True):
         if lot_id in enrolled:
+            for plan in group:
+                enrolled_plans[lot_id, plan["ID"]] = (lookup[lot_id], plan)
             continue
         lot = lookup[lot_id]
         for plan in group:
@@ -213,7 +288,7 @@ async def _catalog(client: CelloClient, vehicle: str, enrolled: set[int], before
                 result.append(_purchase(vehicle, lot, plan, before))
             except CelloError:
                 result.append(Item(_text(lot.get("Name")), "תנאי המנוי לא אומתו. הרכישה אינה זמינה."))
-    return result
+    return result, enrolled_plans
 
 
 async def options(client: CelloClient, vehicle: str, query: str = "") -> list[Item]:
@@ -227,20 +302,27 @@ async def options(client: CelloClient, vehicle: str, query: str = "") -> list[It
     }
     enrolled = {p.lot for p, _ in existing.values() if vehicle in p.vehicles}
     before = tuple(sorted(existing))
-    items = [
-        item
-        for p, row in existing.values()
-        if (item := _management(vehicle, p, row, busy, enrolled, before)) is not None
-    ]
+    plans: _Plans = {}
     if vehicle in busy:
-        items.append(Item("רכישת מנוי", "הרכישה חסומה בזמן חניה בחניון."))
+        catalog = [Item("רכישת מנוי", "הרכישה חסומה בזמן חניה בחניון.")]
     else:
         try:
-            items.extend(await _catalog(client, vehicle, enrolled, before))
+            catalog, plans = await _catalog(client, vehicle, enrolled, before)
         except AuthError:
             raise
         except (CelloError, OSError, TimeoutError):
-            items.append(Item("מנויים לרכישה", "לא ניתן לאמת כרגע את רשימת החניונים."))
+            catalog = [Item("מנויים לרכישה", "לא ניתן לאמת כרגע את רשימת החניונים.")]
+    # A second existing pass for the same car and plan could create overlapping renewals.
+    coverage = Counter((p.lot, p.plan, car) for p, _ in existing.values() for car in p.vehicles)
+    for (lot, plan, _), count in coverage.items():
+        if count > 1:
+            plans.pop((lot, plan), None)
+    items = [
+        item
+        for p, row in existing.values()
+        if (item := _management(vehicle, p, row, busy, enrolled, before, plans)) is not None
+    ]
+    items.extend(catalog)
     # Opaque IDs do not help the user choose between visually identical passes.
     visible = Counter((item.title, item.detail) for item in items)
     key = query.strip().casefold()
@@ -303,13 +385,24 @@ async def execute(client: CelloClient, vehicle: str, offer: Offer) -> bool:
     if action == "lot_cancel" and vehicle in cars:
         after = await _submit(client, "Cancel", body={"TransactionID": key})
         return after is not None and after.keys() == set(data["before"]) - {key}
-    if action == "lot_auto_off" and vehicle in cars and auto is True:
+    if action in ("lot_auto_off", "lot_auto_on"):
         # Cello implements this mutation as a GET. Never use this route to read status.
-        auto = False
+        enable = action == "lot_auto_on"
+        if old.status != 1 or vehicle not in cars or auto is None or auto == enable:
+            raise CelloError(_INVALID)
+        if enable and (
+            data.get("renew") is not True
+            or not offer.recurring
+            or offer.amount is not None
+            or offer.terms_url != _TERMS
+            or (data["expires"] is not None and data["expires"] <= datetime.now(ISRAEL).date().isoformat())
+        ):
+            raise CelloError(_INVALID)
+        auto = enable
         after = await _submit(
             client,
             "AutoRenewal",
-            params={"subscriptionTransactionID": key, "autoRenewal": "false"},
+            params={"subscriptionTransactionID": key, "autoRenewal": "true" if enable else "false"},
             fresh=True,
         )
     else:
@@ -332,7 +425,14 @@ async def execute(client: CelloClient, vehicle: str, offer: Offer) -> bool:
         after = await _submit(client, "UpdateSubscriptionCar", body=body)
     if not after or after.keys() != set(data["before"]):
         return False
-    p, _ = after[key]
+    p, row = after[key]
+    if action == "lot_auto_on" and (
+        _document_date(row.get("ExpirationDate")) != data["expires"]
+        or _document_date(row.get("Created")) != data["created"]
+        or _number(row.get("MaxCars")) != data["limit"]
+        or f"{_text(row.get('ParkingLotName'))} · {_text(row.get('Name'))}" != offer.title
+    ):
+        return False
     return (
         p.lot == old.lot
         and p.plan == old.plan

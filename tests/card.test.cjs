@@ -536,10 +536,12 @@ function checkoutDashboard(section = "payment") {
     }
   };
   card.accept = { name: "acceptCheckout", checked: false };
+  card.renew = { name: "acceptRenewal", checked: false };
   card.pay = { dataset: { ready: "true" }, disabled: true };
   card.sheet = {
     querySelector: (selector) =>
       selector === "[name=acceptCheckout]" ? card.accept :
+      selector === "[name=acceptRenewal]" ? card.renew :
       selector === "[name=checkoutQuery]" ? { value: card.query } : card.pay,
   };
   card.dialog.close = () => { card.dialog.open = false; };
@@ -633,6 +635,195 @@ test("plate-based parking search discloses the variable exit charge before any a
   assert.match(card.html, /ייקבע ביציאה מהחניון.*תעריף החניון.*בעמלה.*www\.cello-app\.com\/parks\/.*payCheckout/s);
   assert.doesNotMatch(card.html, /0\.00 ₪|חינם|ללא חיוב/);
   assert.equal(card.calls.length, 3);
+});
+
+async function ticketDashboard(type = "qr") {
+  const card = checkoutDashboard("payment");
+  const previous = card.sheet.querySelector;
+  card.photo = { name: "ticketPhoto", value: "local", files: [{ name: "capture.jpg" }] };
+  card.camera = { name: "ticketCamera", value: "local", files: [{ name: "camera.jpg" }] };
+  card.code = { name: "ticketCode", value: "" };
+  const fields = {
+    "[name=ticketPhoto]": card.photo,
+    "[name=ticketCamera]": card.camera,
+    "[name=ticketCode]": card.code,
+    ".ticket-status": {},
+  };
+  card.sheet.querySelector = (key) => fields[key] || previous(key);
+  card.offer = {
+    ...card.offer,
+    ticket_type: type,
+    title: "חניון לדוגמה",
+    amount: null,
+    recurring: "לפי התעריף ביציאה",
+  };
+  card.items = [
+    { title: "חניון שאינו נתמך", detail: "אין אפשרות תשלום", offers: [] },
+    { title: card.offer.title, detail: "כרטיס כניסה", offers: [{ ...card.offer, option_id: "private-lot" }] },
+  ];
+  card.requests = [];
+  card.ha.callWS = async (msg) => {
+    card.requests.push({ ...msg });
+    return {
+      ...card.offer,
+      vehicle: place.vehicle,
+      section: "payment",
+      expires_in: 90,
+      checkout_id: "private-ticket",
+      ticket_suffix: msg.code.slice(msg.code.length >= 8 ? -4 : -2),
+      ...card.override,
+    };
+  };
+  await card.checkoutOptions("payment", "מרכז");
+  return card;
+}
+
+test("scan and gallery send only a decoded ticket for the chosen lot over a dedicated websocket", async () => {
+  for (const [type, source, code] of [
+    ["barcode", "camera", "00003219"],
+    ["qr", "photo", "https://example.invalid/never-open?ticket=abc%203<&>"],
+  ]) {
+    const card = await ticketDashboard(type);
+    assert.equal(card.html.match(/data-do="reviewCheckout"/g).length, 1);
+    assert.match(card.html, /חניון לדוגמה.*סריקת/s);
+    assert.doesNotMatch(card.html, /private-lot/);
+    await card.action("reviewCheckout", "0");
+    assert.match(card.html, /capture="environment".*ticketPhoto.*ticketCode/s);
+    assert.doesNotMatch(card.html, /payCheckout/);
+    const input = card[source];
+    card.decodeTicketImage = async (file, kind) => {
+      assert.equal(file, input.files[0]);
+      assert.equal(kind, type);
+      return code;
+    };
+    await card.change(input);
+    assert.equal(input.value, "");
+    assert.equal(card.calls.length, 1);
+    assert.deepEqual(card.requests, [{
+      type: "cello/review_ticket", vehicle: place.vehicle, option_id: "private-lot", code,
+    }]);
+    assert.match(card.html, /••••.*payCheckout/s);
+    assert.ok(!card.html.includes(code));
+    assert.doesNotMatch(card.html, /example.invalid|private-|capture.jpg|camera.jpg/);
+    if (type === "qr") assert.match(card.html, /••••3&lt;&amp;&gt;/);
+    await assert.rejects(card.action("payCheckout"), /לאשר/);
+    card.accept.checked = true;
+    await card.action("payCheckout");
+    assert.deepEqual(card.calls[1], ["confirm_checkout", {
+      vehicle: place.vehicle, checkout_id: "private-ticket", accept_terms: true, confirm: true,
+    }]);
+    await assert.rejects(card.action("payCheckout"));
+    assert.ok(!JSON.stringify(card.calls).includes(code));
+  }
+});
+
+test("manual input preserves leading zeroes and hides even short codes while refusing unsafe text", async () => {
+  const card = await ticketDashboard("barcode");
+  await card.action("reviewCheckout", "0");
+  for (const code of ["", "123", "1234 ", "123\n4", "12ב34", "1".repeat(513)]) {
+    card.code.value = code;
+    await assert.rejects(card.action("enterTicket"));
+    assert.equal(card.code.value, "");
+  }
+  assert.equal(card.requests.length, 0);
+  card.code.value = "0021";
+  await card.action("enterTicket");
+  assert.equal(card.requests[0].code, "0021");
+  assert.equal(card.code.value, "");
+  assert.match(card.html, /••••21/);
+  assert.doesNotMatch(card.html, /0021/);
+  await card.action("cancelCheckout");
+  assert.equal(card.calls.at(-1)[0], "cancel_checkout");
+  await assert.rejects(card.action("enterTicket"));
+  assert.equal(card.requests.length, 1);
+});
+
+test("unreadable scans, changed vehicle and stale or mismatched ticket responses fail safely", async () => {
+  const card = await ticketDashboard();
+  await card.action("reviewCheckout", "0");
+  card.decodeTicketImage = async () => { throw Error("private-code"); };
+  await assert.rejects(card.change(card.photo), /לא ניתן לקרוא/);
+  card.decodeTicketImage = async () => {
+    card.ha.states["select.cello_vehicle"].state = "other";
+    return "private-code";
+  };
+  await assert.rejects(card.change(card.camera), /השתנו/);
+  assert.equal(card.requests.length, 0);
+  for (const override of [{ ticket_suffix: "xxxx" }, { ticket_type: "barcode" }, { ticket_type: null }, { title: "אחר" }]) {
+    const other = await ticketDashboard();
+    await other.action("reviewCheckout", "0");
+    other.override = override;
+    other.code.value = "private-code";
+    await assert.rejects(other.action("enterTicket"), /השתנו/);
+    await assert.rejects(other.action("payCheckout"));
+    assert.doesNotMatch(other.html, /payCheckout|private-code/);
+    assert.deepEqual(other.calls.map(([service]) => service), ["checkout_options", "cancel_checkout"]);
+  }
+  const offline = await ticketDashboard();
+  await offline.action("reviewCheckout", "0");
+  offline.code.value = "private-code";
+  offline.ha.callWS = async () => { throw Error("private-code"); };
+  await assert.rejects(offline.action("enterTicket"), (err) => !err.message.includes("private-code"));
+  assert.equal(offline.code.value, "");
+  await offline.action("ticketBack");
+  await assert.rejects(offline.action("enterTicket"));
+});
+
+test("literal QR paste, short alphanumeric barcode and late responses never reopen or leak codes", async () => {
+  for (const [type, code] of [["qr", "https://example.invalid/never-open?ticket=007"], ["barcode", "04BZ7"]]) {
+    const card = await ticketDashboard(type);
+    await card.action("reviewCheckout", "0");
+    card.code.value = code;
+    await card.action("enterTicket");
+    assert.equal(card.requests[0].code, code);
+    assert.doesNotMatch(card.html, /example.invalid|04BZ7/);
+    await card.action("cancelCheckout");
+  }
+  const card = await ticketDashboard();
+  const review = card.ha.callWS;
+  card.ha.callWS = async (msg) => {
+    card.dialog.open = false;
+    card.checkout = null;
+    return review(msg);
+  };
+  await card.action("reviewCheckout", "0");
+  card.code.value = "late-ticket";
+  await card.action("enterTicket");
+  assert.deepEqual(card.calls[1], ["cancel_checkout", { vehicle: place.vehicle, checkout_id: "private-ticket" }]);
+  assert.doesNotMatch(card.html, /late-ticket|payCheckout/);
+});
+
+test("automatic renewal is separately approved with future charges and cannot be substituted on preview", async () => {
+  for (const enable of [true, false]) {
+    const card = checkoutDashboard("subscriptions");
+    card.offer = { ...card.offer, auto_renewal: enable, recurring: "חידוש ב־50 ₪ לחודש" };
+    card.override = { auto_renewal: !enable };
+    await card.action("checkoutOptions", "subscriptions");
+    await assert.rejects(card.action("reviewCheckout", "0"), /השתנו/);
+    await assert.rejects(card.action("payCheckout"));
+    assert.equal(card.calls.length, 2);
+  }
+  const card = checkoutDashboard("subscriptions");
+  card.offer = { ...card.offer, auto_renewal: true, recurring: "חידוש ב־50 ₪ לחודש" };
+  await card.action("checkoutOptions", "subscriptions");
+  await card.action("reviewCheckout", "0");
+  assert.match(card.html, /חיובים בחידוש.*50 ₪ לחודש.*acceptRenewal.*חיובים חוזרים.*acceptCheckout/s);
+  assert.doesNotMatch(card.html, /אישור חד־פעמי|סכום החיוב/);
+  card.accept.checked = true;
+  await card.change(card.accept);
+  assert.equal(card.pay.disabled, true);
+  await assert.rejects(card.action("payCheckout"), /החידוש האוטומטי/);
+  card.renew.checked = true;
+  await card.change(card.renew);
+  assert.equal(card.pay.disabled, false);
+  card.renew.checked = false;
+  await card.change(card.renew);
+  assert.equal(card.pay.disabled, true);
+  card.renew.checked = true;
+  await card.action("payCheckout");
+  assert.deepEqual(card.calls[2], ["confirm_checkout", {
+    vehicle: place.vehicle, checkout_id: "private-preview", confirm: true, accept_terms: true, accept_renewal: true,
+  }]);
 });
 
 test("checkout rejects unsafe terms links, incomplete prices and untrusted previews", async () => {

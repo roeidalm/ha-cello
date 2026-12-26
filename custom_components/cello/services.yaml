@@ -512,6 +512,9 @@ confirm_checkout:
       required: true
       selector:
         boolean: {}
+    accept_renewal:
+      selector:
+        boolean: {}
     confirm:
       required: true
       selector:

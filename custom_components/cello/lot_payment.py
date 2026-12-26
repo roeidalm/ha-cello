@@ -1,8 +1,9 @@
-"""One-time Cello lot authorization by vehicle number. No recurring approval or gate control."""
+"""One-time Cello authorization by plate or by a ticket at a selected lot."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import Counter
 from datetime import datetime, timedelta
 
@@ -11,8 +12,18 @@ from .checkout_models import Item, Offer
 from .vehicles_api import normalize_vehicle
 
 _PLATE = 9
+_METHODS = {
+    3: ("lot_qr", "קוד QR"),
+    7: ("lot_barcode", "ברקוד"),
+    _PLATE: ("lot_payment", "מספר רכב"),
+}
 _INVALID = "לא ניתן לאמת את פרטי התשלום בחניון."
 _TERMS = "https://www.cello-app.com/parks/"
+
+
+def valid_ticket(code: object) -> bool:
+    """Treat scans as opaque text. Never resolve URLs or discard leading zeros."""
+    return isinstance(code, str) and re.fullmatch(r"[!-~]{4,512}", code) is not None
 
 
 def _positive(value) -> int:
@@ -58,22 +69,30 @@ def _item(row: dict, vehicle: str, automatic: set[int], billing: tuple) -> Item:
         return Item(name, f"{address} · כבר קיים אישור תשלום אוטומטי לרכב. בדקו את מצב החניה.")
     if row.get("Status") not in (None, ""):
         return Item(name, f"{address} · מצב החניון דורש בדיקה ב־Cello.")
-    if type(row.get("ConfirmationType")) is not int or row["ConfirmationType"] != _PLATE:
+    method = row.get("ConfirmationType")
+    if type(method) is not int or method not in _METHODS:
         return Item(name, f"{address} · החניון דורש אמצעי זיהוי אחר. יש לשלם באפליקציה או בחניון.")
+    action, title = _METHODS[method]
+    warning = (
+        f"התשלום מזוהה לפי {title} שמופיע על הכרטיס. בדקו שזה הכרטיס של הרכב והחניון שבחרתם. "
+        "מספר הרכב שתבחרו משמש לאימות ואינו קובע איזה כרטיס יחויב. "
+        if method != _PLATE
+        else ""
+    )
     return Item(
         name,
-        f"{address} · לפי מספר רכב",
+        f"{address} · לפי {title}",
         (
             Offer(
-                "lot_payment",
-                "אישור תשלום בחניון",
+                action,
+                "אישור תשלום בחניון" if method == _PLATE else f"תשלום באמצעות {title}",
                 f"{name} · {address}",
-                "יש לאשר רק אם הרכב נמצא בחניון הזה. החיוב יחול על החניה הנוכחית בלבד "
+                warning + "יש לאשר רק אם הרכב נמצא בחניון הזה. החיוב יחול על החניה הנוכחית בלבד "
                 "באמצעי התשלום השמור ב־Cello. הסכום ייקבע לפי משך החניה ותעריף החניון. "
                 "לפי מחירון Cello עמלת ההפעלה במסלול BASIC היא 1.90 ₪ ובמסלולי PRO ו־GOLD יש פטור. "
                 "יש לבדוק את התעריף בחניון ואת המסלול לפני האישור.",
                 None,
-                {"lot": key, "vehicle": vehicle, "type": _PLATE, "billing": billing},
+                {"lot": key, "vehicle": vehicle, "type": method, "billing": billing},
                 "חיוב חד־פעמי לפי תעריף החניון ביציאה",
                 _TERMS,
             ),
@@ -131,20 +150,26 @@ async def options(client: CelloClient, vehicle: str, query: str = "") -> list[It
     ]
 
 
-async def execute(client: CelloClient, vehicle: str, offer: Offer) -> bool:
+async def execute(
+    client: CelloClient, vehicle: str, offer: Offer, *, ticket_code: str | None = None
+) -> bool:
     """Require the returned transaction in the account's active lots. This is not a final receipt."""
     lot = _positive(offer.payload.get("lot"))
     customer = _positive(client.customer_id)
+    method = offer.payload.get("type")
     if (
-        offer.action != "lot_payment"
+        type(method) is not int
+        or method not in _METHODS
+        or offer.action != _METHODS[method][0]
         or normalize_vehicle(vehicle) != vehicle
         or offer.payload.get("vehicle") != vehicle
-        or offer.payload.get("type") != _PLATE
+        or (ticket_code is not None if method == _PLATE else not valid_ticket(ticket_code))
         or offer.amount is not None
     ):
         raise CelloError(_INVALID)
-    # In Cello's plate flow the number is the Code. CarNumber is not a separate DTO field here.
-    body = {"ParkingLotID": lot, "Code": vehicle, "CodeType": _PLATE, "Approved": True}
+    # The chosen lot sets the method. The generic ticket recognition route can itself charge.
+    code = vehicle if method == _PLATE else ticket_code
+    body = {"ParkingLotID": lot, "Code": code, "CodeType": method, "Approved": True}
     try:
         reply = await client._request("ParkingLot/ApprovePayment", body=body)
     except AuthError:

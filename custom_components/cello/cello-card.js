@@ -116,6 +116,7 @@ const checkoutSections = {
   tolls: { tab: "tolls", title: "ניהול מנויי אגרה", icon: "road-variant" },
 };
 const checkoutStale = "הרכב או פרטי הפעולה השתנו. יש לחזור לשירותי Cello ולבדוק מחדש.";
+const ticketKinds = { qr: "קוד QR", barcode: "ברקוד" };
 const hasText = (s) => typeof s === "string" && s.trim().length > 0;
 function validTermsLink(link) {
   if (link == null || link === "") return true;
@@ -134,6 +135,10 @@ function validCheckout(offer, section) {
   const n = offer?.amount;
   return (
     hasText(offer?.label) && hasText(offer.title) && hasText(offer.terms) &&
+    (offer.ticket_type == null ||
+      (section === "payment" && ["qr", "barcode"].includes(offer.ticket_type))) &&
+    (offer.auto_renewal == null || offer.auto_renewal === false ||
+      (offer.auto_renewal === true && section === "subscriptions" && n === null && hasText(offer.recurring))) &&
     (offer.recurring == null || typeof offer.recurring === "string") &&
     validTermsLink(offer.terms_url) &&
     ((n === null && (section !== "payment" || hasText(offer.recurring))) ||
@@ -246,6 +251,11 @@ class CelloParkingCard extends HTMLElement {
     clearInterval(this.timer);
     clearTimeout(this.toastTimer);
     clearTimeout(this.checkoutTimer);
+    if (this.checkout?.review) void this.discardCheckout(this.checkout, this.checkout.review);
+    if (this.checkout && this.dialog.open) {
+      this.sheet.replaceChildren();
+      this.dialog.close();
+    }
     this.checkout = null;
     this.releaseDocument();
   }
@@ -1174,7 +1184,7 @@ class CelloParkingCard extends HTMLElement {
     let body = `<div class="checkout-head">${icon("car-outline")}${this.vehicleTitle(vehicle)}</div>`;
     if (section !== "tolls") {
       if (section === "payment")
-        body += '<p class="checkout-hint">לחיוב לפי מספר הרכב, בחרו את החניון שבו אתם חונים כעת. החיפוש אינו כרוך בתשלום.</p>';
+        body += '<p class="checkout-hint">בחרו את החניון שבו אתם חונים עכשיו. לפי החניון אפשר לשלם באמצעות מספר הרכב, קוד QR או ברקוד על הכרטיס.</p>';
       body += `<div class="query"><label>שם חניון או כתובת<input type="search" name="checkoutQuery" minlength="2" maxlength="64" autocomplete="off" value="${esc(query)}"></label>
         ${btn("searchCheckout", "חיפוש", "magnify", "soft")}</div>`;
       if (query)
@@ -1202,10 +1212,13 @@ class CelloParkingCard extends HTMLElement {
         }
         // Keep option and approval tokens out of the rendered markup.
         const index = flow.offers.push(offer) - 1;
-        const detail = [offer.title !== item.title && esc(offer.title), esc(offer.recurring)].filter(Boolean);
-        const label = `<span class="grow">${esc(offer.label)}${detail.length ? `<small>${detail.join(" · ")}</small>` : ""}</span>`;
+        const includeTitle = offer.title !== item.title && !(section === "payment" && offer.title.startsWith(item.title + " · "));
+        const detail = [includeTitle && esc(offer.title), esc(offer.recurring)].filter(Boolean);
+        const prompt = offer.ticket_type ? "סריקת " + ticketKinds[offer.ticket_type] : esc(offer.label);
+        const symbol = offer.ticket_type ? (offer.ticket_type === "qr" ? "qrcode-scan" : "barcode-scan") : "";
+        const label = `<span class="grow">${prompt}${detail.length ? `<small>${detail.join(" · ")}</small>` : ""}</span>`;
         const price = offer.amount === null ? "" : amount(offer.amount);
-        body += btn("reviewCheckout", label + price + icon("chevron-left"), "", "soft checkout-option", `data-id="${index}"`);
+        body += btn("reviewCheckout", label + price + icon("chevron-left"), symbol, "soft checkout-option", `data-id="${index}"`);
       }
       body += "</article>";
     }
@@ -1219,23 +1232,115 @@ class CelloParkingCard extends HTMLElement {
     if (query.length < 2 || query.length > 64) throw Error("הזינו שם חניון או כתובת באורך 2 עד 64 תווים.");
     return this.checkoutOptions(flow.section, query);
   }
+  showTicket(flow, offer) {
+    flow.ticket = offer;
+    const kind = ticketKinds[offer.ticket_type];
+    const pick = (capture) => `<label class="ticket-picker">
+      ${icon(capture ? "camera-outline" : "image-outline")}${capture ? "צילום כרטיס" : "בחירה מהגלריה"}
+      <input type="file" name="${capture ? "ticketCamera" : "ticketPhoto"}" accept="image/*" ${capture ? 'capture="environment"' : ""}>
+    </label>`;
+    this.show(
+      "סריקת " + kind,
+      summaryRow("רכב", this.vehicleTitle(flow.account.vehicle)) +
+        summaryRow("חניון", esc(offer.title)) +
+        `<p class="explain">צלמו את הקוד בשלמותו כשהכרטיס ישר ובתאורה טובה. התמונה נשארת במכשיר. רק הקוד מועבר ל־Home Assistant להצגת התנאים לפני אישור התשלום.</p>
+        <div class="ticket-pickers">${pick(true)}${pick(false)}</div>
+        <details><summary>הקלדה או הדבקה של הקוד</summary>
+          <label>הקוד שעל הכרטיס<textarea name="ticketCode" dir="ltr" rows="2" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea></label>
+          <p class="checkout-hint">הזינו את הקוד בדיוק כפי שהופיע, כולל אפסים בתחילתו. אם נדרשת גם שעת כניסה, בדקו את הכרטיס ב־Cello לפני התשלום.</p>
+          ${btn("enterTicket", "הצגת פרטי התשלום", "chevron-left", "soft")}
+        </details><p class="ticket-status" aria-live="polite"></p>`,
+      btn("ticketBack", "חזרה לחניונים", "chevron-right"),
+    );
+  }
+  async decodeTicketImage(file, kind) {
+    const { decodeTicket } = await import("/cello-static/ticket-reader.js?v=0.8.1");
+    return decodeTicket(file, kind);
+  }
+  async readTicket(input) {
+    const flow = this.checkout;
+    this.checkCheckout(flow);
+    const offer = flow.ticket;
+    if (!offer || flow.review || flow.section !== "payment") throw Error(checkoutStale);
+    const manual = this.sheet.querySelector("[name=ticketCode]");
+    const status = this.sheet.querySelector(".ticket-status");
+    if (!manual || !status) throw Error(checkoutStale);
+    const error = this.sheet.querySelector('.error[role="alert"]');
+    if (error) error.hidden = true;
+    let code;
+    if (input) {
+      if (input !== this.sheet.querySelector(`[name=${input.name}]`)) throw Error(checkoutStale);
+      const file = input.files?.[0];
+      input.value = "";
+      if (!file) return;
+      manual.value = "";
+      status.textContent = "קורא את הקוד במכשיר…";
+      try {
+        code = await this.decodeTicketImage(file, offer.ticket_type);
+      } catch {
+        throw Error("לא ניתן לקרוא את הכרטיס. נסו תמונה ברורה של קוד אחד או הדביקו את הקוד.");
+      } finally {
+        status.textContent = "";
+      }
+    } else {
+      code = manual.value;
+      manual.value = "";
+    }
+    if (typeof code !== "string" || !/^[!-~]{4,512}$/.test(code))
+      throw Error("יש להזין קוד כרטיס באורך 4 עד 512 תווים ללא רווחים.");
+    this.checkCheckout(flow);
+    if (flow.ticket !== offer || flow.review) throw Error(checkoutStale);
+    status.textContent = "מכין את פרטי התשלום…";
+    const suffix = code.slice(code.length >= 8 ? -4 : -2);
+    const started = Date.now();
+    let review;
+    try {
+      // Keep the ticket out of HA service calls, event payloads and rendered HTML.
+      review = await this.ha.callWS({
+        type: "cello/review_ticket",
+        vehicle: flow.account.vehicle,
+        option_id: offer.option_id,
+        code,
+      });
+    } catch {
+      throw Error("לא ניתן להכין את פרטי הכרטיס. חזרו לרשימת החניונים ובחרו מחדש.");
+    } finally {
+      status.textContent = "";
+    }
+    if (!this.dialog.open || flow !== this.checkout) return this.discardCheckout(flow, review);
+    try {
+      if (review?.ticket_suffix !== suffix || flow.ticket !== offer) throw Error(checkoutStale);
+      this.showCheckoutReview(flow, offer, review, started);
+    } catch (err) {
+      await this.discardCheckout(flow, review);
+      throw err;
+    }
+  }
   async reviewCheckout(id) {
     const flow = this.checkout;
     this.checkCheckout(flow);
     const offer = /^(0|[1-9]\d*)$/.test(id) && flow.offers[+id];
-    if (!offer || flow.review) throw Error(checkoutStale);
+    if (!offer || flow.review || flow.ticket) throw Error(checkoutStale);
+    if (offer.ticket_type) return this.showTicket(flow, offer);
     const { vehicle } = flow.account;
     const started = Date.now();
     const review = await this.read("request_checkout", { vehicle, option_id: offer.option_id });
-    if (!this.dialog.open || flow !== this.checkout) return;
+    if (!this.dialog.open || flow !== this.checkout) return this.discardCheckout(flow, review);
+    return this.showCheckoutReview(flow, offer, review, started);
+  }
+  showCheckoutReview(flow, offer, review, started) {
     this.checkCheckout(flow);
+    const { vehicle } = flow.account;
     if (
       !hasText(review?.checkout_id) || review.vehicle !== vehicle || review.section !== flow.section ||
       !Number.isInteger(review.expires_in) || review.expires_in <= 0 || review.expires_in > 90 ||
       started + review.expires_in * 1000 <= Date.now() || !validCheckout(review, flow.section) ||
+      (review.ticket_type ?? null) !== (offer.ticket_type ?? null) ||
+      !!review.auto_renewal !== !!offer.auto_renewal ||
       ["title", "label", "terms", "amount", "recurring", "terms_url"].some((k) => review[k] !== offer[k])
     )
       throw Error(checkoutStale);
+    flow.ticket = null;
     flow.review = review;
     flow.expires = started + review.expires_in * 1000;
     const total = review.amount !== null ? amount(review.amount)
@@ -1244,30 +1349,39 @@ class CelloParkingCard extends HTMLElement {
       "אישור פעולה ב־Cello",
       summaryRow("רכב", this.vehicleTitle(vehicle)) +
         summaryRow("שירות", esc(review.title)) +
+        (review.ticket_type
+          ? summaryRow(ticketKinds[review.ticket_type], `<bdi dir="ltr">••••${esc(review.ticket_suffix)}</bdi>`)
+          : "") +
         summaryRow("פעולה", esc(review.label)) +
-        (flow.section !== "payment" && review.amount === null && !review.recurring ? "" : summaryRow("סכום החיוב", total)) +
-        (review.recurring ? summaryRow("תנאי החיוב", esc(review.recurring)) : "") +
+        (review.auto_renewal || (flow.section !== "payment" && review.amount === null && !review.recurring)
+          ? "" : summaryRow("סכום החיוב", total)) +
+        (review.recurring ? summaryRow(review.auto_renewal ? "חיובים בחידוש" : "תנאי החיוב", esc(review.recurring)) : "") +
         `<p class="notice">${esc(review.terms)}</p>` +
         (review.terms_url
           ? `<a class="terms" href="${esc(review.terms_url)}" target="_blank" rel="noopener noreferrer">לתנאים המלאים${icon("open-in-new")}</a>`
           : "") +
+        (review.auto_renewal
+          ? '<label class="line consent"><input type="checkbox" name="acceptRenewal">ברצוני להפעיל חידוש אוטומטי וחיובים חוזרים לפי תנאי המנוי</label>'
+          : "") +
         `<label class="line consent"><input type="checkbox" name="acceptCheckout">קראתי את התנאים והם מקובלים עליי</label>
-        <p class="checkout-expiry" aria-live="polite">אישור חד־פעמי בתוקף ל־${review.expires_in} שניות.</p>`,
+        <p class="checkout-expiry" aria-live="polite">חלון האישור ייסגר תוך ${review.expires_in} שניות.</p>`,
       btn("cancelCheckout", "ביטול") +
         btn("payCheckout", esc(review.label) + (review.amount === null ? "" : " · " + total), "", "primary", "disabled"),
     );
   }
-  async cancelCheckout(close = false) {
-    const flow = this.checkout;
-    const review = flow?.review;
-    this.checkout = null;
-    if (review && flow.account.owner === this.ha.user?.id) {
+  async discardCheckout(flow, review) {
+    if (hasText(review?.checkout_id) && review.vehicle === flow.account.vehicle && flow.account.owner === this.ha.user?.id) {
       try {
         await this.read("cancel_checkout", { vehicle: review.vehicle, checkout_id: review.checkout_id });
       } catch {
         // The single-use server preview expires on its own. Never submit it after cancellation.
       }
     }
+  }
+  async cancelCheckout(close = false) {
+    const flow = this.checkout;
+    this.checkout = null;
+    await this.discardCheckout(flow, flow?.review);
     if (!this.dialog.open) return;
     if (close || !flow || flow.account !== this.account || flow.account.vehicle !== this.vehicle) this.dialog.close();
     else this.drawAccount();
@@ -1278,6 +1392,8 @@ class CelloParkingCard extends HTMLElement {
     const review = flow.review;
     if (!review || Date.now() >= flow.expires) throw Error("האישור פג. יש לבדוק את התנאים מחדש.");
     if (!this.sheet.querySelector("[name=acceptCheckout]")?.checked) throw Error("יש לאשר את התנאים תחילה.");
+    if (review.auto_renewal && !this.sheet.querySelector("[name=acceptRenewal]")?.checked)
+      throw Error("יש לאשר בנפרד את החידוש האוטומטי ואת החיובים החוזרים.");
     // Spend the local review before awaiting a response, including on timeout.
     flow.review = null;
     flow.offers = [];
@@ -1285,7 +1401,10 @@ class CelloParkingCard extends HTMLElement {
     const { vehicle, checkout_id } = review;
     let result;
     try {
-      result = await this.read("confirm_checkout", { vehicle, checkout_id, confirm: true, accept_terms: true });
+      result = await this.read("confirm_checkout", {
+        vehicle, checkout_id, confirm: true, accept_terms: true,
+        ...(review.auto_renewal && { accept_renewal: true }),
+      });
     } catch {
       // A lost response cannot establish whether a charge or registration went through.
     }
@@ -1594,6 +1713,10 @@ class CelloParkingCard extends HTMLElement {
         .join("")
     );
   }
+  checkoutReady() {
+    return this.sheet.querySelector("[name=acceptCheckout]")?.checked &&
+      (!this.checkout?.review?.auto_renewal || this.sheet.querySelector("[name=acceptRenewal]")?.checked);
+  }
   show(title, html, actions = "") {
     clearTimeout(this.checkoutTimer);
     this.sheet.innerHTML = `<div class="sheet-head"><h2 id="sheet-title">${title}</h2>${btn("close", "", "close", "square", 'aria-label="סגירה"')}</div>
@@ -1605,11 +1728,13 @@ class CelloParkingCard extends HTMLElement {
     )) {
       button.disabled = true;
       if (button.dataset.do === "payCheckout") {
-        const consent = this.sheet.querySelector("[name=acceptCheckout]");
+        const checks = this.sheet.querySelectorAll(".consent input");
         const expiry = this.sheet.querySelector(".checkout-expiry");
         this.checkoutTimer = setTimeout(() => {
-          consent.disabled = true;
-          consent.checked = false;
+          for (const check of checks) {
+            check.disabled = true;
+            check.checked = false;
+          }
           button.disabled = true;
           expiry.textContent = "האישור פג. חזרו לרשימת השירותים ובחרו מחדש.";
           expiry.classList.add("warn");
@@ -1618,7 +1743,7 @@ class CelloParkingCard extends HTMLElement {
       setTimeout(() => {
         if (button.dataset.do === "payCheckout") {
           button.dataset.ready = "true";
-          button.disabled = !this.sheet.querySelector("[name=acceptCheckout]")?.checked;
+          button.disabled = !this.checkoutReady();
         } else button.disabled = false;
       }, 700);
     }
@@ -1938,10 +2063,11 @@ class CelloParkingCard extends HTMLElement {
     this.sheet.querySelector(".scroll").scrollTop = savedScroll || 0;
   }
   async change(el) {
-    if (["lotQuery", "accountMonth", "checkoutQuery"].includes(el.name)) return;
-    if (el.name === "acceptCheckout") {
+    if (["lotQuery", "accountMonth", "checkoutQuery", "ticketCode"].includes(el.name)) return;
+    if (el.name === "ticketCamera" || el.name === "ticketPhoto") return this.readTicket(el);
+    if (el.name === "acceptCheckout" || el.name === "acceptRenewal") {
       const button = this.sheet.querySelector('[data-do="payCheckout"]');
-      if (button) button.disabled = button.dataset.ready !== "true" || !el.checked;
+      if (button) button.disabled = button.dataset.ready !== "true" || !this.checkoutReady();
       return;
     }
     if (el.name === "favorite") return this.chooseFavorite(el.value);
@@ -2278,6 +2404,12 @@ class CelloParkingCard extends HTMLElement {
         return this.searchCheckout();
       case "reviewCheckout":
         return this.reviewCheckout(id);
+      case "enterTicket":
+        return this.readTicket();
+      case "ticketBack":
+        this.checkCheckout(this.checkout);
+        if (!this.checkout.ticket || this.checkout.review) throw Error(checkoutStale);
+        return this.checkoutOptions("payment", this.checkout.query);
       case "cancelCheckout":
         return this.cancelCheckout();
       case "payCheckout":
@@ -2778,6 +2910,10 @@ details{padding-top:4px;border-top:1px solid var(--line)}summary{padding:12px 0;
 .bill{padding:12px 0}.bill+.bill{border-top:1px solid var(--line)}.bill .flat{flex:none}.bill>span{color:var(--accent);font-size:13px}
 .checkout-head,.terms{display:flex;align-items:center;gap:8px;font-weight:600;color:var(--accent)}.checkout-head,.checkout-hint{margin-bottom:12px}.checkout-head+.ledger{margin:0 0 16px}
 .checkout-item p{white-space:pre-wrap}.checkout-option{width:100%;text-align:start;justify-content:flex-start;margin-top:10px;min-height:48px}.checkout-option small{margin-top:3px;font-weight:400;color:var(--ink)}.checkout-option bdi,footer bdi{white-space:nowrap}
+.ticket-pickers{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:10px;margin:16px 0}
+.scroll label.ticket-picker{position:relative;align-items:center;justify-content:center;background:var(--soft);color:var(--accent);min-height:82px;margin:0;padding:12px 6px;border-radius:14px;overflow:hidden;cursor:pointer}
+.ticket-picker input{position:absolute;inset:0;opacity:0;height:100%;padding:0}.ticket-picker:focus-within,.scroll textarea:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.scroll textarea{width:100%;font:inherit;font-size:16px;font-weight:400;background:var(--surface);color:var(--ink);border-radius:12px;border:1px solid var(--line);padding:10px 13px;resize:vertical}.ticket-status:not(:empty){margin-top:12px;color:var(--accent)}
 .terms{min-height:44px;width:fit-content}.terms ha-icon{--mdc-icon-size:17px}.scroll label.consent{margin:10px 0 4px}.billing{margin:20px 0 0;padding-top:16px;border-top:1px solid var(--line)}.billing+.expense-date{border:0;padding-top:0}
 .file{display:flex;flex:1;justify-content:center;align-items:center;gap:8px;padding:10px;background:var(--soft);border-radius:12px;color:var(--accent);font-weight:600;text-decoration:none;min-height:44px}
 .file:focus-visible{outline:3px solid var(--accent);outline-offset:2px}.file:hover{text-decoration:underline}

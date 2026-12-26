@@ -705,6 +705,9 @@
         "accept_terms": {
           "name": "I accept the displayed terms"
         },
+        "accept_renewal": {
+          "name": "I authorize automatic renewal and future charges"
+        },
         "confirm": {
           "name": "Approve this operation"
         }
