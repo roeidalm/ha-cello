@@ -63,7 +63,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 for name in files
             ]
         )
-        add_extra_js_url(hass, "/cello-static/cello-card.js?v=0.8.1")
+        add_extra_js_url(hass, "/cello-static/cello-card.js?v=0.9.0")
 
     def coordinator(data) -> CelloCoordinator:
         entries = [
@@ -125,6 +125,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 raise ServiceValidationError("Unknown public tariff city")
             return {"zones": catalog[data["city"]]}
         runtime = coordinator(data)
+        if call.service == "car_connected":
+            await runtime.car_return.signal(call)
+            # Shortcuts may request a service response. Acknowledge only the signal.
+            return {"received": True}
         if call.service in DASHBOARD_SERVICES:
             return await handle_dashboard(runtime, call)
         if call.service in SIMULATION:
@@ -182,6 +186,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         vol.Required("confirm"): vol.All(bool, vol.IsTrue()),
     }
     for name, schema in {
+        "car_connected": {**ACCOUNT, vol.Required("vehicle"): str},
         "request_renewal": renewal,
         "confirm_renewal": {**renewal, vol.Required("renewal_id"): vol.All(str, vol.Length(min=32, max=32))},
         **SIMULATION,
@@ -232,6 +237,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: CelloEntry) -> bool:
     runtime.auto.setup()
     runtime.planner.setup()
     runtime.simulation.setup()
+    runtime.car_return.setup()
     runtime.journal.setup()
     runtime.async_update_listeners()
     entry.async_on_unload(entry.add_update_listener(options_changed))

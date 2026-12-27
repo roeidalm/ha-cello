@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import EventOrigin
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.cello import automatic, coordinator, planner
@@ -70,7 +72,10 @@ class Simulation:
         self.client.app_active.return_value = []
         self.client.change.side_effect = self.change
         self.phone = SimpleNamespace(
-            entry_id="app", disabled_by=None, data={"user_id": USER, "device_name": "Synthetic"}
+            entry_id="app",
+            disabled_by=None,
+            state=ConfigEntryState.LOADED,
+            data={"user_id": USER, "device_name": "Synthetic", "os_name": "iOS", "model": "iPhone"},
         )
         self.c = coordinator.CelloCoordinator(Mock(), Mock(entry_id="mock", options={}), self.client)
         self.c.hass.auth.async_get_user = AsyncMock(
@@ -129,9 +134,13 @@ class Simulation:
         self.now = when
         await self.engine._wake(when)
 
-    async def press(self, action, owner=USER, parent=None):
+    async def press(self, action, owner=USER, parent=None, **fields):
         await self.engine.mobile(
-            SimpleNamespace(data={"action": action}, context=SimpleNamespace(user_id=owner, parent_id=parent))
+            SimpleNamespace(
+                data={"action": action, **fields},
+                context=SimpleNamespace(user_id=owner, parent_id=parent),
+                origin=EventOrigin.remote,
+            )
         )
 
 
@@ -191,6 +200,23 @@ async def test_preview_is_read_only_owner_scoped_one_use_and_expires(sim, monkey
         with pytest.raises(ServiceValidationError):
             await sim.engine.cancel(owner, {**plan, "confirm": True, **change})
     assert len(sim.saved) == 1
+
+
+async def test_android_only_bound_companion_can_skip_plan(sim):
+    sim.phone.data.update(os_name="Android", model="Synthetic", device_id="registered-device")
+    await sim.schedule()
+    await sim.run(START - LEAD)
+    data = sim.send.await_args.args[2]["data"]
+    assert data["url"] == data["clickAction"] == automatic.DASHBOARD
+    [button] = data["actions"]
+    assert button["authenticationRequired"] is True
+    await sim.press(button["action"])
+    await sim.press(button["action"], device_id="other-device")
+    assert len(sim.saved) == 1
+    await sim.press(button["action"], device_id="registered-device")
+    assert not sim.saved
+    await sim.run(START)
+    sim.client.change.assert_not_awaited()
 
 
 async def test_edit_and_cancel_after_restart_invalidates_stale_mobile_and_form(sim):

@@ -8,15 +8,14 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
-from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
-from homeassistant.util import slugify
 
 from .api import Parking
-from .automatic import DASHBOARD
+from .automatic import dashboard_data
+from .car_links import mobile_phone, person_matches
 from .const import POLL_SECONDS
 
 if TYPE_CHECKING:
@@ -61,6 +60,9 @@ EVENTS = {
     "stop_cancelled": ("info", "בקשת הסיום בוטלה"),
     "stop_expired": ("warning", "תוקף בקשת הסיום פג"),
     "stop_approved": ("info", "התקבל אישור אישי לסיום"),
+    "return_to_car_asked": ("info", "נשלחה שאלה על סיום החניה בעקבות חזרה לרכב"),
+    "return_to_car_failed": ("warning", "לא ניתן היה להשלים את בדיקת החזרה לרכב. בדקו את מצב החניה"),
+    "return_to_car_snoozed": ("info", "התזכורת על חזרה לרכב נדחתה בחמש דקות"),
     "offer_cancelled": ("info", "ההצעה של Cello נדחתה"),
     "offer_expired": ("warning", "תוקף ההצעה של Cello פג"),
     "offer_approved": ("info", "ההצעה של Cello אושרה"),
@@ -251,6 +253,12 @@ class Journal:
         # An explicit binding takes precedence over automatic and detection preferences.
         bindings = {}
         assigned = [dict(pair, vehicle=car) for car, pair in self.c.fleet.bindings.items()]
+        # Do not fall back to a saved renewal or planner profile for a reassigned Person.
+        unavailable = {
+            pair["vehicle"]
+            for pair in assigned
+            if pair.get("person") and not person_matches(self.hass, pair["owner"], pair["person"])
+        }
         for profile in (
             *assigned,
             *self.c.auto.states,
@@ -258,7 +266,11 @@ class Journal:
             *self.c.planner._plans.values(),
         ):
             owner, phone, car = (profile.get(k) for k in ("owner", "phone", "vehicle"))
-            if all(isinstance(v, str) and v for v in (owner, phone, car)) and car not in bindings:
+            if (
+                all(isinstance(v, str) and v for v in (owner, phone, car))
+                and car not in bindings
+                and car not in unavailable
+            ):
                 bindings[car] = owner, phone, car
         return {_fingerprint(*p): p for p in bindings.values()}
 
@@ -273,17 +285,8 @@ class Journal:
         return dict(recipients.values())
 
     def _service(self, owner: str, phone: str) -> str | None:
-        apps = [p for p in self.hass.config_entries.async_entries("mobile_app") if not p.disabled_by]
-        matches = [p for p in apps if p.entry_id == phone and p.data.get("user_id") == owner]
-        if len(matches) != 1 or matches[0].state is not ConfigEntryState.LOADED:
-            return None
-        name = matches[0].data.get("device_name")
-        if not name:
-            return None
-        service = slugify("mobile_app_" + name)
-        if sum(slugify("mobile_app_" + (p.data.get("device_name") or "")) == service for p in apps) != 1:
-            return None
-        return service if self.hass.services.has_service("notify", service) else None
+        pair = mobile_phone(self.hass, owner, phone)
+        return pair[1] if pair else None
 
     async def _admin(self, owner) -> bool:
         user = await self.hass.auth.async_get_user(owner) if owner else None
@@ -345,7 +348,7 @@ class Journal:
                     {
                         "title": title,
                         "message": message,
-                        "data": {"url": DASHBOARD, "tag": f"cello_connection_{self.entry.entry_id}"},
+                        "data": dashboard_data(f"cello_connection_{self.entry.entry_id}"),
                     },
                     blocking=True,
                 )

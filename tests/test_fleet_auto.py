@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import EventOrigin
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.cello import automatic, coordinator, fleet_auto, manual_renewal, planner
@@ -93,7 +95,12 @@ class Simulation:
         self.set_time(NOON)
 
     def phone(self, name):
-        return SimpleNamespace(entry_id=name, disabled_by=None, data={"user_id": OWNER, "device_name": name})
+        return SimpleNamespace(
+            entry_id=name,
+            disabled_by=None,
+            state=ConfigEntryState.LOADED,
+            data={"user_id": OWNER, "device_name": name, "os_name": "iOS", "model": "iPhone"},
+        )
 
     def queue(self, hass, coro, name):
         self.tasks.append(asyncio.create_task(coro))
@@ -175,6 +182,7 @@ class Simulation:
             SimpleNamespace(
                 data={"action": f"CELLO_{auto.state['nonce']}_{choice}"},
                 context=SimpleNamespace(user_id=owner, parent_id=None),
+                origin=EventOrigin.remote,
             )
         )
 

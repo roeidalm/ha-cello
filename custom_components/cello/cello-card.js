@@ -66,8 +66,58 @@ function nextRate(p) {
 }
 const isoTime = (val) => (val?.includes("T") ? clock(val) : val?.slice(0, 5) || "—");
 const renewalTerms =
-  "30 דקות לפני סיום החניה נבקש באייפון המקושר אישור חד־פעמי. רק אם תאשרו באייפון, 5 דקות לפני הסיום נסגור את החניה לחיוב ונבקש להפעיל חניה חדשה בתשלום באותו אזור. אם לא תענו, נשלח תזכורת בלבד, ללא חיוב נוסף.";
+  "30 דקות לפני סיום החניה נבקש בטלפון המקושר אישור חד־פעמי. רק אם תאשרו בטלפון, 5 דקות לפני הסיום נסגור את החניה לחיוב ונבקש להפעיל חניה חדשה בתשלום באותו אזור. אם לא תענו, נשלח תזכורת בלבד, ללא חיוב נוסף.";
 const detectionSwitch = "switch.cello_parking_detection";
+const returnSources = {
+  off: "כבוי",
+  ios: "קיצורי דרך באייפון",
+  bluetooth: "Bluetooth ברכב",
+  android_auto: "Android Auto",
+};
+const returnPrompt =
+  "בחיבור לרכב בזמן חניה פעילה תתקבל התראה עם ״סיום חניה״, ״עדיין חונה״ או ״הזכר בעוד 5 דקות״. " +
+  "החניה תסתיים רק לאחר לחיצה נוספת על ״אישור סיום החניה״ לאותה חניה. בלי תשובה אין שינוי.";
+const carBinding = (car) => ({
+  phone_id: car.phone_id || "",
+  person_id: car.person_id || "",
+  return_source: car.return_source || "off",
+  bluetooth_id: car.bluetooth_id || "",
+});
+function bindingDetails(fleet, selection) {
+  const { phone_id, person_id, return_source, bluetooth_id } = selection;
+  const phone = fleet.phones.find((p) => p.phone_id === phone_id);
+  const person = fleet.people?.find((p) => p.person_id === person_id);
+  if (phone_id && !phone) throw Error("הטלפון אינו זמין. יש לרענן את הרשימה.");
+  if (person_id && (!person?.user_id || person.user_id !== phone?.user_id))
+    throw Error("יש לבחור אדם וטלפון שמקושרים לאותו משתמש.");
+  let device;
+  if (return_source !== "off") {
+    if (!phone || !person) throw Error("לזיהוי חזרה לרכב יש לבחור אדם וטלפון.");
+    if (
+      (return_source === "ios" && phone.platform !== "ios") ||
+      (return_source === "bluetooth" && (phone.platform !== "android" || !phone.bluetooth_available)) ||
+      (return_source === "android_auto" && (phone.platform !== "android" || !phone.android_auto_available)) ||
+      !Object.hasOwn(returnSources, return_source)
+    ) throw Error("החיבור שנבחר אינו זמין בטלפון. בדקו את הגדרות החיישנים ורעננו את הרשימה.");
+    if (return_source === "bluetooth") {
+      device = phone.bluetooth_devices?.find((d) => d.id === bluetooth_id);
+      if (!device || !bluetooth_id) throw Error("יש לבחור את מכשיר ה־Bluetooth של הרכב.");
+    }
+    if (phone.platform === "android" && fleet.cars.some((car) =>
+      car.vehicle !== selection.vehicle && car.phone_id === phone_id &&
+      ["android_auto", "bluetooth"].includes(car.return_source) &&
+      (car.return_source === "android_auto" || return_source === "android_auto" || car.bluetooth_id === bluetooth_id)
+    )) throw Error("הטלפון כבר משויך לזיהוי רכב אחר. לכמה רכבים בחרו מכשיר Bluetooth שונה לכל רכב.");
+  }
+  if (bluetooth_id && !device) throw Error("חיבור ה־Bluetooth השתנה. יש לבחור אותו מחדש.");
+  return {
+    phone: phone ? [phone.user_name, phone.phone_name].filter(Boolean).join(" · ") : "",
+    user: phone?.user_id,
+    platform: phone?.platform,
+    person: person?.name,
+    device: device?.name,
+  };
+}
 const sameZone = (choice, candidate) =>
   ok(choice?.city_id) &&
   ok(choice.zone_id) &&
@@ -612,7 +662,7 @@ class CelloParkingCard extends HTMLElement {
             skipped: "ללא הארכה",
             final: "סוף שעות התשלום",
             blocked: "נדרשת בדיקה",
-          }[auto.status] || ((auto.plan_auto_extend ?? auto.enabled) ? "אישור באייפון" : "ידני בלבד");
+          }[auto.status] || ((auto.plan_auto_extend ?? auto.enabled) ? "אישור בטלפון" : "ידני בלבד");
         return btn(
           "chooseCar",
           `<span>${this.vehicleTitle(s.vehicle)}<small>${esc(location)}</small></span>
@@ -668,7 +718,8 @@ class CelloParkingCard extends HTMLElement {
       const plans = this.plans.filter((p) => p.vehicle === vehicle);
       const description = [
         session && "חניה עד " + clock(session.ends),
-        (auto.plan_auto_extend ?? auto.enabled) && "בקשות הארכה באייפון",
+        (auto.plan_auto_extend ?? auto.enabled) && "בקשות הארכה בטלפון",
+        car?.return_source && car.return_source !== "off" && "התראה בחזרה לרכב",
         this.plansReady &&
           !this.listError &&
           plans.length &&
@@ -717,63 +768,180 @@ class CelloParkingCard extends HTMLElement {
   manageCar(vehicle) {
     const car = this.car(vehicle);
     if (!car || !this.vehicles.includes(vehicle)) throw Error("הרכב אינו זמין. פתחו את רשימת הרכבים מחדש.");
-    const { phones, default_vehicle, auth_issue } = this.fleetData;
-    const active = this.parked(vehicle);
-    const enabled = this.profile(vehicle).enabled === true;
+    const { phones, default_vehicle, user_id } = this.fleetData;
     const unavailable = car.phone_id && !phones.some((phone) => phone.phone_id === car.phone_id);
-    const phoneOptions = [
-      ["", "ללא שיוך"],
-      ...(unavailable ? [[car.phone_id, "הטלפון המשויך אינו זמין"]] : []),
-      ...phones.map((phone) => [phone.phone_id, this.phoneLabel(phone)]),
-    ];
+    this.vehicleReview = null;
     this.vehicleDraft = {
       vehicle,
       selected: this.vehicle,
-      phone_id: car.phone_id || "",
+      owner: user_id,
+      assigned: car.assigned_user,
+      settings: carBinding(car),
+      values: carBinding(car),
       preferred: default_vehicle,
+      isDefault: default_vehicle === vehicle,
+      locked: !!car.active || this.parked(vehicle) || (this.otherOwner(vehicle) && !unavailable),
     };
+    this.drawCarSettings();
+  }
+  drawCarSettings(focus) {
+    const draft = this.vehicleDraft;
+    const { vehicle, values, locked } = draft;
+    const car = this.car(vehicle);
+    const { phones, people = [], auth_issue } = this.fleetData;
+    const person = people.find((p) => p.person_id === values.person_id);
+    const phone = phones.find((p) => p.phone_id === values.phone_id);
+    const active = !!car.active || this.parked(vehicle);
+    const enabled = this.profile(vehicle).enabled === true;
+    const phoneOptions = [
+      ["", "ללא שיוך"],
+      ...(!phone && values.phone_id ? [[values.phone_id, "הטלפון המשויך אינו זמין"]] : []),
+      ...phones.filter((p) => !person || person.user_id === p.user_id || values.phone_id === p.phone_id)
+        .map((p) => [p.phone_id, this.phoneLabel(p)]),
+    ];
+    const personOptions = [
+      ["", "ללא שיוך"],
+      ...(!person && values.person_id ? [[values.person_id, "האדם המשויך אינו זמין"]] : []),
+      ...people.map((p) => [p.person_id, p.name]),
+    ];
     const mayDelete = car.removable && !active && !enabled && !auth_issue && !this.otherOwner(vehicle);
-    const reason = active ? "הרכב בחניה פעילה." : enabled ? "בקשות הארכה באייפון מופעלות לרכב." : car.reason;
-    const actions = btn("fleetBack", "חזרה") + btn("reviewSettings", "בדיקת השינויים", "check", "primary");
+    const reason = active ? "הרכב בחניה פעילה." : enabled ? "בקשות הארכה בטלפון מופעלות לרכב." : car.reason;
+    const scroll = focus && this.sheet.querySelector(".scroll")?.scrollTop;
     this.show(
       "ניהול רכב",
       `<div class="car-row"><span>${this.vehicleTitle(vehicle)}</span>${auth_issue || this.otherOwner(vehicle) ? "" : btn("renameCar", "עריכת כינוי", "pencil-outline", "flat", carId(vehicle))}</div>
-      <h3>בבית החכם</h3>
-      <label class="line"><input name="preferred" type="checkbox" ${default_vehicle === vehicle ? "checked" : ""}>הרכב הקבוע שלי</label>
-      ${field("phone", "משתמש וטלפון להתראות", phoneOptions, car.phone_id || "")}
-      ${active ? "<p>אפשר לשנות את השיוך בסיום החניה.</p>" : "<p>אם כבר הוגדרו בקשות הארכה, זיהוי או תזמונים לרכב, יש לבחור את האייפון שמשמש אותם.</p>"}
-      ${!phones.length ? "<p>לא נמצא טלפון מחובר עם הרשאת התראות.</p>" : ""}
+      <label class="line"><input name="preferred" type="checkbox" ${draft.isDefault ? "checked" : ""}>הרכב הקבוע שלי</label>
+      <h3>שיוך בבית החכם</h3>
+      ${field("person_id", "אדם", personOptions, values.person_id)}
+      ${field("phone", "טלפון להתראות", phoneOptions, values.phone_id)}
+      ${active ? "<p>אפשר לשנות את השיוך בסיום החניה.</p>" : locked ? "<p>רק המשתמש המשויך לרכב יכול לשנות את השיוך.</p>" : ""}
+      ${!phones.length || (person && !phones.some((p) => p.user_id === person.user_id))
+        ? "<p>לא נמצא טלפון מתאים עם הרשאת התראות.</p>"
+        : !active && !locked && (enabled || this.plans.some((p) => p.vehicle === vehicle))
+          ? "<p>לרכב יש תזמון או בקשות הארכה. יש לבחור את הטלפון שכבר משמש אותם.</p>" : ""}
+      ${this.returnControls(draft, person, phone)}
       <h3>בחשבון Cello</h3>
       ${mayDelete ? btn("deleteCar", "הסרה מהחשבון", "trash-can-outline", "flat danger", carId(vehicle)) : `<p>לא ניתן להסיר את הרכב כרגע. ${esc(reason)}</p>`}`,
-      actions,
+      btn("fleetBack", "חזרה") + btn("reviewSettings", "בדיקת השינויים", "check", "primary"),
     );
-    if (active || (this.otherOwner(vehicle) && !unavailable))
-      this.sheet.querySelector("[name=phone]").disabled = true;
+    for (const key of ["phone", "person_id", "return_source", "bluetooth_id"]) {
+      const control = this.sheet.querySelector(`[name=${key}]`);
+      if (control) control.disabled = !!locked || (key === "return_source" && values.return_source === "off" &&
+        (!person?.user_id || person.user_id !== phone?.user_id));
+    }
+    if (focus) {
+      this.sheet.querySelector(".scroll").scrollTop = scroll || 0;
+      this.sheet.querySelector(`[name=${focus}]`)?.focus?.({ preventScroll: true });
+    }
+  }
+  returnControls(draft, person, phone) {
+    const { vehicle, values } = draft;
+    const source = values.return_source;
+    const sources = ["off"];
+    if (phone?.platform === "ios") sources.push("ios");
+    if (phone?.platform === "android") sources.push("bluetooth", "android_auto");
+    if (!sources.includes(source)) sources.push(source);
+    let body = "<h3>חזרה לרכב</h3>" +
+      field("return_source", "קבלת התראה בעת חיבור", sources.map((v) => [v, returnSources[v] || "לא זמין"]), source);
+    if (!person?.user_id || person.user_id !== phone?.user_id)
+      return body + "<p>להפעלת התראה בחרו אדם וטלפון של אותו משתמש. שיוך טלפון בלבד ממשיך לפעול להתראות הרגילות.</p>";
+    if (source === "off") return body + "<p>אפשר לקבל הצעה לסיום חניה עם החיבור לרכב. החניה לא תסתיים אוטומטית.</p>";
+    if (source === "ios") {
+      const shortcut = (id, title, value) => `<div class="copy-row">
+        <label>${title}<input readonly name="${id}" dir="ltr" value="${esc(value)}"></label>
+        ${btn("copyConnection", "", "content-copy", "square", `data-id="${id}" aria-label="העתקת ${title}"`)}</div>`;
+      body += `<details class="connect-guide" ${draft.settings.return_source !== "ios" ? "open" : ""}>
+        <summary>הגדרת ״קיצורים״ באייפון</summary>
+        <ol><li>באייפון המשויך צרו אוטומציה אישית באפליקציית ״קיצורים״. בחרו CarPlay רק אם האייפון מתחבר כך לרכב אחד בלבד. לכמה רכבים בחרו בכל אוטומציה את מכשיר ה־Bluetooth של הרכב המתאים לפי שמו.</li>
+        <li>בחרו ״הפעלה מיידית״ (Run Immediately).</li>
+        <li>הוסיפו את הפעולה Perform Action של Home Assistant בחשבון המשויך לרכב. בחרו את השרת של הבית והזינו את הפרטים הבאים.</li></ol>
+        ${shortcut("connectionAction", "שם הפעולה", "cello.car_connected")}
+        ${shortcut("connectionData", "נתוני הפעולה (JSON)", JSON.stringify({ vehicle }))}
+        <p class="copy-status" aria-live="polite"></p></details>`;
+    } else if (source === "bluetooth") {
+      const devices = phone.bluetooth_devices || [];
+      const choices = [["", "בחרו מכשיר"], ...devices.map((d) => [d.id, d.name])];
+      if (values.bluetooth_id && !devices.some((d) => d.id === values.bluetooth_id))
+        choices.push([values.bluetooth_id, "המכשיר המשויך אינו זמין"]);
+      body += field("bluetooth_id", "מכשיר Bluetooth של הרכב", choices, values.bluetooth_id);
+      body += phone.bluetooth_available && devices.length
+        ? "<p>בחרו את המכשיר הקבוע ברכב הזה. חיבור לאוזניות או למכשיר אחר לא יפעיל את ההתראה.</p>"
+        : '<p class="notice">ב־Android הפעילו את חיישן Bluetooth Connection באפליקציית Home Assistant, אפשרו גישה למכשירים בקרבת מקום וחברו את הטלפון לרכב. רעננו את רשימת הרכבים.</p>';
+    } else if (source === "android_auto") {
+      body += '<p class="notice">השתמשו ב־Android Auto רק אם הטלפון מתחבר כך לרכב הזה בלבד. אם הטלפון משמש כמה רכבים, בחרו מכשיר Bluetooth מסוים.</p>';
+      if (!phone.android_auto_available)
+        body += "<p>הפעילו את חיישן Android Auto באפליקציית Home Assistant ורעננו את רשימת הרכבים.</p>";
+    }
+    return body + `<p class="explain">${returnPrompt}</p>`;
+  }
+  async copyConnection(id) {
+    const draft = this.vehicleDraft;
+    if (draft?.values?.return_source !== "ios" || draft.selected !== this.vehicle ||
+        !["connectionAction", "connectionData"].includes(id)) throw Error("יש לפתוח את הגדרות החיבור מחדש.");
+    const input = this.sheet.querySelector(`[name=${id}]`);
+    const status = this.sheet.querySelector(".copy-status");
+    if (!input || !status) return;
+    try {
+      await navigator.clipboard.writeText(input.value);
+      status.textContent = "הועתק ללוח.";
+    } catch {
+      input.focus();
+      input.select();
+      status.textContent = "הטקסט נבחר. בחרו ״העתקה״ בתפריט המכשיר.";
+    }
+  }
+  changeBinding(el) {
+    const draft = this.vehicleDraft;
+    if (!draft?.values || this.vehicleReview || draft.locked || draft.selected !== this.vehicle)
+      throw Error("השיוך אינו זמין לשינוי.");
+    const { values } = draft;
+    draft.isDefault = this.sheet.querySelector("[name=preferred]").checked;
+    if (el.name === "person_id") {
+      const person = this.fleetData.people?.find((p) => p.person_id === el.value);
+      const phone = this.fleetData.phones.find((p) => p.phone_id === values.phone_id);
+      if (person && person.user_id !== phone?.user_id) values.phone_id = "";
+    }
+    const key = el.name === "phone" ? "phone_id" : el.name;
+    if (values[key] === el.value) return;
+    values[key] = el.value;
+    if (key === "phone_id" && !el.value) values.person_id = "";
+    if (key === "person_id" || key === "phone_id") values.return_source = "off";
+    if (key !== "bluetooth_id") values.bluetooth_id = "";
+    this.drawCarSettings(el.name);
   }
   reviewSettings() {
     const draft = this.vehicleDraft;
-    if (!draft || draft.selected !== this.vehicle) throw Error("בחירת הרכב השתנתה. פתחו את ההגדרות מחדש.");
-    const { vehicle } = draft;
-    const phoneId = this.sheet.querySelector("[name=phone]").value;
+    if (!draft?.values || draft.selected !== this.vehicle) throw Error("בחירת הרכב השתנתה. פתחו את ההגדרות מחדש.");
+    const { vehicle, settings, values } = draft;
     const preferred = this.sheet.querySelector("[name=preferred]").checked;
+    draft.isDefault = preferred;
     const data = { vehicle };
     let changes = "";
     if (preferred !== (draft.preferred === vehicle)) {
       data.default_vehicle = preferred;
       changes += summaryRow("הרכב הקבוע שלי", preferred ? plate(vehicle) : "ביטול הבחירה");
     }
-    if (phoneId !== draft.phone_id) {
-      const phone = this.fleetData.phones.find((p) => p.phone_id === phoneId);
-      if (phoneId && !phone) throw Error("הטלפון אינו זמין. יש לרענן את הרשימה.");
-      data.phone_id = phoneId;
-      changes +=
-        summaryRow("משתמש וטלפון", phone ? esc(this.phoneLabel(phone)) : "הסרת שיוך") +
-        (phone
-          ? "<p>רק המשתמש המשויך יוכל לנהל את החניה לרכב זה.</p>"
-          : "<p>הגבלת הניהול למשתמש המשויך תוסר.</p>");
+    for (const key of Object.keys(settings)) {
+      const name = key === "phone_id" ? "phone" : key;
+      values[key] = this.sheet.querySelector(`[name=${name}]`)?.value ?? values[key];
+    }
+    let details;
+    if (Object.keys(settings).some((key) => values[key] !== settings[key])) {
+      if (draft.locked || this.parked(vehicle)) throw Error("אי אפשר לשנות כעת את שיוך הרכב.");
+      Object.assign(data, values);
+      details = bindingDetails(this.fleetData, data);
+      changes += summaryRow("אדם", esc(details.person || "ללא שיוך")) +
+        summaryRow("טלפון להתראות", esc(details.phone || "ללא שיוך")) +
+        summaryRow("חזרה לרכב", returnSources[values.return_source]) +
+        (details.device ? summaryRow("מכשיר Bluetooth", esc(details.device)) : "") +
+        (values.return_source !== "off" ? `<p class="explain">${returnPrompt}</p>` : "");
+      if (values.phone_id !== settings.phone_id)
+        changes += details.phone
+          ? "<p>רק המשתמש המשויך יוכל לנהל את החניה לרכב הזה.</p>"
+          : "<p>הגבלת הניהול למשתמש המשויך תוסר.</p>";
     }
     if (!changes) throw Error("לא נעשו שינויים בהגדרות הרכב.");
-    this.vehicleReview = { data, draft };
+    this.vehicleReview = { data, draft, details };
     this.confirm(
       "אישור הגדרות רכב",
       summaryRow("רכב", this.vehicleTitle(vehicle)) +
@@ -790,14 +958,16 @@ class CelloParkingCard extends HTMLElement {
     this.vehicleReview = null;
     if (!review || review.draft.selected !== this.vehicle)
       throw Error("בחירת הרכב השתנתה. יש לבדוק את ההגדרות מחדש.");
-    const { data, draft } = review;
+    const { data, draft, details } = review;
     const current = await this.read("fleet");
     const car = current.cars.find((c) => c.vehicle === data.vehicle);
     if (
-      !car ||
-      this.vehicle !== draft.selected ||
+      !car || this.vehicleDraft !== draft ||
+      this.vehicle !== draft.selected || current.user_id !== draft.owner || car.assigned_user !== draft.assigned ||
       current.default_vehicle !== draft.preferred ||
-      (car.phone_id || "") !== draft.phone_id ||
+      Object.entries(carBinding(car)).some(([key, value]) => value !== draft.settings[key]) ||
+      (details && (car.active || this.parked(data.vehicle) ||
+        JSON.stringify(bindingDetails(current, data)) !== JSON.stringify(details))) ||
       !this.dialog.open
     )
       throw Error("הגדרות הרכב השתנו. יש לפתוח את הרשימה מחדש.");
@@ -1024,7 +1194,7 @@ class CelloParkingCard extends HTMLElement {
       `<p>חניה בכחול־לבן · ${this.vehicleTitle(vehicle)}</p>
       <div class="row caps">${input("dailyCap", "ליום", daily)}${input("monthlyCap", "לחודש", monthly)}</div>
       <p>להסרת מגבלה הזינו 0 בשדה המתאים.</p>
-      <p class="explain">לפני הפעלה או הארכה דרך הבית החכם נבדק הצפי למלוא החיוב. אם הוא יחרוג מהמגבלה או שלא ניתן לחשב אותו, הפעולה תיחסם. זה חל גם על תזמונים והארכות שאושרו באייפון.</p>
+      <p class="explain">לפני הפעלה או הארכה דרך הבית החכם נבדק הצפי למלוא החיוב. אם הוא יחרוג מהמגבלה או שלא ניתן לחשב אותו, הפעולה תיחסם. זה חל גם על תזמונים והארכות שאושרו בטלפון.</p>
       <p class="note">המגבלה אינה מסיימת חניה קיימת. פעולות ישירות ב־Cello אינן נחסמות. חיובים עשויים להתעדכן באיחור.</p>`,
       btn("reviewLimits", "בדיקת השינוי", "wallet-outline", "primary"),
     );
@@ -1041,7 +1211,7 @@ class CelloParkingCard extends HTMLElement {
       summaryRow("רכב", esc(vehicle)) +
         summaryRow("ליום", daily ? amount(daily) : "ללא מגבלה") +
         summaryRow("לחודש", monthly ? amount(monthly) : "ללא מגבלה") +
-        '<p class="notice">השינוי ייכנס לתוקף מיד ויחול גם על תזמונים קיימים והארכות שאושרו באייפון.</p>',
+        '<p class="notice">השינוי ייכנס לתוקף מיד ויחול גם על תזמונים קיימים והארכות שאושרו בטלפון.</p>',
       btn("editLimits", "עריכה") + btn("saveLimits", "שמירת מגבלות", "", "primary"),
     );
   }
@@ -1501,9 +1671,9 @@ class CelloParkingCard extends HTMLElement {
         monitoring: !a.prompt_at
           ? "ממתינה לחניה"
           : `${a.extends_at ? "בקשת אישור" : "התראה"} ב־${clock(a.prompt_at)}`,
-        asking: "ממתינה לאישור באייפון",
-        approved: "התקבל אישור חד־פעמי באייפון",
-        reminded: a.reminder_sent === false ? "תום הזמן לאישור באייפון" : "נשלחה תזכורת 5 דקות לפני הסיום",
+        asking: "ממתינה לאישור בטלפון",
+        approved: "התקבל אישור חד־פעמי בטלפון",
+        reminded: a.reminder_sent === false ? "תום הזמן לאישור בטלפון" : "נשלחה תזכורת 5 דקות לפני הסיום",
         final: "סוף שעות התשלום מתקרב",
         skipped: "לא תתבצע הארכה",
         checking: "בדיקה מול Cello",
@@ -1517,7 +1687,7 @@ class CelloParkingCard extends HTMLElement {
       "<i></i>",
       "",
       "toggle",
-      `role="switch" aria-label="בקשות הארכה באייפון לרכב ${esc(this.vehicle)}" aria-checked="${on}" ${carId(this.vehicle)} ${ok(this.vehicle) && !locked && ok(this.state("switch.cello_auto_extend")) ? "" : "disabled"}`,
+      `role="switch" aria-label="בקשות הארכה בטלפון לרכב ${esc(this.vehicle)}" aria-checked="${on}" ${carId(this.vehicle)} ${ok(this.vehicle) && !locked && ok(this.state("switch.cello_auto_extend")) ? "" : "disabled"}`,
     );
     let out = heading(
       "autorenew",
@@ -1542,11 +1712,11 @@ class CelloParkingCard extends HTMLElement {
       const timing = `ב־${clock(a.extends_at)} נסגור את החניה לחיוב ונבקש להפעיל חניה חדשה בתשלום באותו אזור`;
       out += state === "approved"
         ? `<p class="note">${timing}, אם החניה עדיין פעילה. האישור תקף לחניה זו בלבד.</p>`
-        : `<p class="note">רק באישור חד־פעמי באייפון, ${timing}. ללא תשובה תישלח תזכורת בלבד, ללא חיוב נוסף.</p>`;
+        : `<p class="note">רק באישור חד־פעמי בטלפון, ${timing}. ללא תשובה תישלח תזכורת בלבד, ללא חיוב נוסף.</p>`;
     } else if (on && a.prompt_at && !close && state === "monitoring")
       out += '<p class="notice">שעות התשלום עדיין בבדיקה.</p>';
     else if (on && state === "monitoring")
-      out += '<p class="note">לכל הארכה נדרש אישור נפרד באייפון. ללא אישור לא תתבצע הארכה.</p>';
+      out += '<p class="note">לכל הארכה נדרש אישור נפרד בטלפון. ללא אישור לא תתבצע הארכה.</p>';
     if (
       ["monitoring", "asking", "approved", "checking"].includes(state) &&
       (a.can_skip ?? this.available("skip_extension"))
@@ -1563,6 +1733,9 @@ class CelloParkingCard extends HTMLElement {
   detectionPanel() {
     const state = this.state(detectionSwitch),
       on = state === "on";
+    if (!on && this.hasAndroidPhone())
+      return heading("cellphone-marker", "זיהוי חניה", "הדמיית מיקום ותנועה זמינה באייפון בלבד") +
+        '<p class="note">להתראת חזרה לרכב ב־Android בחרו Bluetooth או Android Auto בהגדרות הרכב.</p>';
     const a = this.attrs("sensor.cello_detection_status");
     const status = !ok(state)
       ? "הזיהוי אינו זמין"
@@ -1576,7 +1749,7 @@ class CelloParkingCard extends HTMLElement {
       "toggle",
       `role="switch" aria-label="זיהוי חניה בהדמיה" aria-checked="${on}" ${!ok(state) || (!on && !ok(this.vehicle)) ? "disabled" : ""}`,
     );
-    const top = heading("cellphone-marker", "זיהוי חניה", "הדמיה בלבד · " + status, toggle);
+    const top = heading("cellphone-marker", "זיהוי חניה", "הדמיה באייפון בלבד · " + status, toggle);
     if (!on)
       return (
         top +
@@ -1597,6 +1770,10 @@ class CelloParkingCard extends HTMLElement {
       <div class="actions">${btn("detectLocation", "בדיקת מיקום", "crosshairs-gps", "soft")}${btn("detectTests", "בדיקת התראות", "bell-outline")}</div>
     </details>`
     );
+  }
+  hasAndroidPhone() {
+    const id = this.car(this.vehicle)?.phone_id;
+    return !!id && this.fleetData.phones.some((p) => p.phone_id === id && p.platform === "android");
   }
   async inspectDetection() {
     if (this.state(detectionSwitch) !== "on") return;
@@ -1706,7 +1883,7 @@ class CelloParkingCard extends HTMLElement {
           (p) => `<article>
       <strong>${when(p.next_at)}</strong><span>${esc(dayNames(p.weekdays))}</span>
       <p>${esc(place(p.location))} · ${this.vehicleTitle(p.vehicle)}</p>
-      <p>${amount(nextRate(p))} לשעה · ${p.auto_extend ? "בקשת הארכה באייפון" : "הארכה ידנית בלבד"} · ${p.reminder_minutes ? `התראה ${p.reminder_minutes} דק׳ מראש` : "ללא תזכורת"}</p>
+      <p>${amount(nextRate(p))} לשעה · ${p.auto_extend ? "בקשת הארכה בטלפון" : "הארכה ידנית בלבד"} · ${p.reminder_minutes ? `התראה ${p.reminder_minutes} דק׳ מראש` : "ללא תזכורת"}</p>
       <div class="inline">${btn("edit", "עריכה", "pencil-outline", "flat", `data-id="${esc(p.plan_id)}"`)}${btn("cancel", "ביטול תזמון", "calendar-remove-outline", "flat danger", `data-id="${esc(p.plan_id)}"`)}</div>
     </article>`,
         )
@@ -2052,7 +2229,7 @@ class CelloParkingCard extends HTMLElement {
       [0, 5, 10, 15, 30, 60].map((t) => [t, t ? t + " דקות לפני ההפעלה" : "ללא תזכורת"]),
       d.reminder_minutes,
     );
-    const auto = `<label class="line"><input type="checkbox" name="auto_extend" ${d.auto_extend ? "checked" : ""}>לבקש באייפון אישור לכל הארכה</label>`;
+    const auto = `<label class="line"><input type="checkbox" name="auto_extend" ${d.auto_extend ? "checked" : ""}>לבקש בטלפון אישור לכל הארכה</label>`;
     const tariff = table ? `<details><summary>תעריפי האזור</summary>${table}</details>` : "";
     const savedScroll = this.dialog.open ? this.sheet.querySelector(".scroll")?.scrollTop : 0;
     this.show(
@@ -2063,6 +2240,8 @@ class CelloParkingCard extends HTMLElement {
     this.sheet.querySelector(".scroll").scrollTop = savedScroll || 0;
   }
   async change(el) {
+    if (["person_id", "phone", "return_source", "bluetooth_id"].includes(el.name))
+      return this.changeBinding(el);
     if (["lotQuery", "accountMonth", "checkoutQuery", "ticketCode"].includes(el.name)) return;
     if (el.name === "ticketCamera" || el.name === "ticketPhoto") return this.readTicket(el);
     if (el.name === "acceptCheckout" || el.name === "acceptRenewal") {
@@ -2240,7 +2419,7 @@ class CelloParkingCard extends HTMLElement {
       `<h3>${esc(p.location)}</h3>${summaryRow("רכב", esc(p.vehicle))}
       ${summaryRow("הפעלה קרובה", when(p.next_at))}${summaryRow("חזרה", dayNames(p.weekdays))}
       ${summaryRow("התראה", p.reminder_minutes ? p.reminder_minutes + " דקות מראש" : "ללא תזכורת")}
-      ${summaryRow("בקשות הארכה באייפון", p.auto_extend ? "כן" : "לא")}
+      ${summaryRow("בקשות הארכה בטלפון", p.auto_extend ? "כן" : "לא")}
       <h3>תעריף ייחוס ושעת סיום התשלום</h3>${rates}
       ${overlap ? '<p class="notice">המועד חופף לחניה הפעילה. אם עדיין תהיה חניה לרכב, ההפעלה תידלג.</p>' : ""}
       <p class="explain">${p.weekdays.length ? "ההפעלה תחזור בכל שבוע עד לביטול. חגים וערבי חג יידלגו. " : ""}החיוב בפועל נקבע ב־Cello לפי הזכאות. אם הרכב זז, יש לבטל לפני המועד.</p>
@@ -2366,7 +2545,13 @@ class CelloParkingCard extends HTMLElement {
         return;
       case "manageCar":
         return this.manageCar(id);
+      case "copyConnection":
+        return this.copyConnection(id);
       case "settingsBack":
+        if (this.vehicleReview?.draft && this.vehicleReview.draft === this.vehicleDraft) {
+          this.vehicleReview = null;
+          return this.drawCarSettings();
+        }
         return this.manageCar(this.vehicleDraft.vehicle);
       case "reviewSettings":
         return this.reviewSettings();
@@ -2496,6 +2681,7 @@ class CelloParkingCard extends HTMLElement {
             "detectOff",
             "כיבוי ההדמיה",
           );
+        if (this.hasAndroidPhone()) throw Error("הדמיית מיקום ותנועה זמינה באייפון בלבד.");
         if (state !== "off" || !ok(this.vehicle)) throw Error("בחרו רכב ובדקו את זמינות הזיהוי.");
         this.detectionCar = this.vehicle;
         return this.confirm(
@@ -2514,7 +2700,7 @@ class CelloParkingCard extends HTMLElement {
         const enable = key === "detectOn";
         if (
           this.state(detectionSwitch) !== (enable ? "off" : "on") ||
-          (enable && (!ok(this.detectionCar) || this.vehicle !== this.detectionCar))
+          (enable && (this.hasAndroidPhone() || !ok(this.detectionCar) || this.vehicle !== this.detectionCar))
         )
           throw Error("הבחירה השתנתה. יש לבדוק שוב את פרטי הזיהוי.");
         await this.service(enable ? "turn_on" : "turn_off", { entity_id: detectionSwitch }, "switch");
@@ -2724,7 +2910,7 @@ class CelloParkingCard extends HTMLElement {
             "כיבוי",
           );
         return this.confirm(
-          "בקשות הארכה באייפון",
+          "בקשות הארכה בטלפון",
           summaryRow("רכב", this.vehicleTitle(id)) +
             renewalTerms +
             " ההגדרה תישמר גם לחניות הבאות של הרכב הזה. כל הארכה תצריך אישור חדש.",
@@ -2888,6 +3074,7 @@ input,select{width:100%;font-size:16px;font-weight:400;max-width:100%;text-overf
 .week{grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;margin-bottom:14px}.week button{padding:0}
 details{padding-top:4px;border-top:1px solid var(--line)}summary{padding:12px 0;color:var(--accent);font-weight:600}
 .detector{margin-top:14px}.detector summary{padding-bottom:6px;font-size:14px}.detector[open] summary{padding-bottom:14px}.detector .actions{flex-wrap:wrap;margin-top:14px}.detector .actions button{flex-basis:125px;padding-inline:6px}
+.connect-guide{font-size:14px}.connect-guide ol{margin:0 0 12px;padding-inline-start:20px}.connect-guide li+li{margin-top:6px}.copy-row{display:flex;align-items:flex-end;gap:8px;margin-bottom:12px}.copy-row .square{flex:none}.scroll .copy-row label{flex:1;margin:0}.copy-row input{background:var(--bg);cursor:text}.copy-status{color:var(--accent)}
 .notice,.explain{padding:13px 15px;margin:14px 0 0;border-radius:12px;font-size:14px;white-space:pre-wrap}.notice{background:var(--warning-bg);color:var(--warning)}.explain{background:var(--soft);color:var(--ink)}.warn{color:var(--red)}
 .log-link{width:100%;justify-content:flex-start;font-size:13px;margin:10px 0 -10px;border-top:1px solid var(--line);border-radius:0}
 .log-link ha-icon:last-child{margin-inline-start:auto}.ledger{margin-top:10px;gap:8px;flex-wrap:wrap}.ledger button{padding:8px 6px;font-size:14px;flex:1 1 130px;gap:6px}

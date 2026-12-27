@@ -435,8 +435,8 @@
           "name": "Minutes before start (0, 5, 10, 15, 30 or 60)"
         },
         "auto_extend": {
-          "name": "Ask for iPhone approval for each renewal",
-          "description": "The paired iPhone receives a request 30 minutes before parking ends. Only explicit approval for this session allows the system to end it for billing and request a paid restart 5 minutes before expiry. Without a reply, it sends a reminder only, with no extra charge."
+          "name": "Ask for phone approval for each renewal",
+          "description": "The paired phone receives a request 30 minutes before parking ends. Only explicit approval for this session allows the system to end it for billing and request a paid restart 5 minutes before expiry. Without a reply, it sends a reminder only, with no extra charge."
         },
         "plan_id": {
           "name": "Schedule ID"
@@ -787,7 +787,7 @@
     },
     "vehicle_settings": {
       "name": "Vehicle settings",
-      "description": "Save your default vehicle or link a vehicle to an active administrator’s iPhone.",
+      "description": "Link a vehicle to a person and phone. Return reminders are off by default.",
       "fields": {
         "config_entry_id": {
           "name": "Account"
@@ -799,7 +799,16 @@
           "name": "My default vehicle"
         },
         "phone_id": {
-          "name": "iPhone entry ID, empty to unlink"
+          "name": "phone entry ID, empty to unlink"
+        },
+        "person_id": {
+          "name": "Person entity ID, empty to unlink"
+        },
+        "return_source": {
+          "name": "Return detection source"
+        },
+        "bluetooth_id": {
+          "name": "Bluetooth device reference from vehicle settings"
         },
         "confirm": {
           "name": "Confirm change"
@@ -808,7 +817,7 @@
     },
     "set_renewal": {
       "name": "Renewal requests by vehicle",
-      "description": "The paired iPhone receives a request 30 minutes before parking ends. Only explicit approval for this session allows the system to end it for billing and request a paid restart 5 minutes before expiry. Without a reply, it sends a reminder only, with no extra charge.",
+      "description": "The paired phone receives a request 30 minutes before parking ends. Only explicit approval for this session allows the system to end it for billing and request a paid restart 5 minutes before expiry. Without a reply, it sends a reminder only, with no extra charge.",
       "fields": {
         "config_entry_id": {
           "name": "Account"
@@ -817,7 +826,7 @@
           "name": "Vehicle number"
         },
         "enabled": {
-          "name": "Send approval requests to this vehicle’s paired iPhone"
+          "name": "Send approval requests to this vehicle’s paired phone"
         },
         "confirm": {
           "name": "Confirm the setting change only"
@@ -826,7 +835,7 @@
     },
     "renewal_action": {
       "name": "Skip a renewal or manage a morning start",
-      "description": "Skip a renewal, approve a morning start or cancel it. Only the paired iPhone can approve renewal five minutes before expiry.",
+      "description": "Skip a renewal, approve a morning start or cancel it. Only the paired phone can approve renewal five minutes before expiry.",
       "fields": {
         "config_entry_id": {
           "name": "Account"
@@ -842,6 +851,18 @@
         },
         "expected_at": {
           "name": "Reviewed action time (ISO 8601)"
+        }
+      }
+    },
+    "car_connected": {
+      "name": "iPhone connected to vehicle",
+      "description": "Report a connection from Shortcuts. An active session can trigger a prompt. Stopping requires separate approval.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account"
+        },
+        "vehicle": {
+          "name": "Vehicle number"
         }
       }
     }

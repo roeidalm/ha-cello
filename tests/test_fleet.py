@@ -41,6 +41,7 @@ class Account:
         self.writes = []
         self.stored = {}
         hass = Mock()
+        hass.states.async_all.return_value = []
         self.phones = [mobile("one"), mobile("two")]
         hass.config_entries.async_entries.return_value = self.phones
         hass.services.has_service.return_value = True

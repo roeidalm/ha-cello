@@ -234,7 +234,7 @@ preview_plan:
           min: 0
           max: 60
           mode: box
-    # Requests approval on the paired iPhone for each scheduled session.
+    # Requests approval on the paired phone for each scheduled session.
     auto_extend:
       required: true
       selector:
@@ -592,6 +592,16 @@ vehicle_commit:
       required: true
       selector:
         boolean: {}
+car_connected:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: cello
+    vehicle:
+      required: true
+      selector:
+        text: {}
 vehicle_settings:
   fields:
     config_entry_id:
@@ -606,6 +616,16 @@ vehicle_settings:
       selector:
         boolean: {}
     phone_id:
+      selector:
+        text: {}
+    person_id:
+      selector:
+        text: {}
+    return_source:
+      selector:
+        select:
+          options: ["off", "ios", "bluetooth", "android_auto"]
+    bluetooth_id:
       selector:
         text: {}
     confirm:
@@ -631,7 +651,7 @@ set_renewal:
       required: true
       selector:
         boolean: {}
-# The per-session approval for a timed restart is exclusive to the paired iPhone.
+# The per-session approval for a timed restart is exclusive to the paired phone.
 renewal_action:
   fields:
     config_entry_id:

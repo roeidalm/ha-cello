@@ -18,14 +18,15 @@ from homeassistant.helpers.storage import Store
 from .api import ISRAEL, CelloError
 from .automatic import (
     BAD_STORAGE,
-    DASHBOARD,
     GRACE,
     STORE_ERRORS,
     ApprovalStorageError,
+    dashboard_data,
     load_approvals,
     offer_pending,
     save_approvals,
     stop_pending,
+    valid_mobile_reply,
     vehicle_label,
 )
 from .availability import availability as check_availability
@@ -445,6 +446,7 @@ class Planner:
                 and (p.get("reminded") or p.get("sending"))
                 and p["revision"] != self._dispatched
                 and event.data.get("action") == f"CELLO_SKIP_PLAN_{p['revision']}"
+                and valid_mobile_reply(self.hass, event, p["owner"], p["phone"])
             ):
                 self._veto.add(p["revision"])
                 try:
@@ -461,7 +463,7 @@ class Planner:
     async def _notify(self, p: dict, title: str, text: str, *, reminder=False) -> bool:
         title = f"Cello · {title}"
         text = f"{vehicle_label(self.c, p['vehicle'])} · {p['location']}\n{text}"
-        extra = {"url": DASHBOARD, "tag": f"cello_plan_{p['plan_id']}"}
+        extra = dashboard_data(f"cello_plan_{p['plan_id']}")
         persistent_notification.async_create(self.hass, text, title, extra["tag"])
         auto = self.c.auto.for_vehicle(p["vehicle"])
         try:

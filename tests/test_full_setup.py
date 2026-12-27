@@ -203,6 +203,8 @@ async def test_setup_and_services(tmp_path, monkeypatch):
         assert (await action("get_parking"))["sessions"] == []
         assert state("binary_sensor.cello_parking_active") == "off"
         await _check_fleet(hass, client, owner, action)
+        for source in ("ios", "bluetooth", "android_auto"):
+            await _check_return(hass, entry, client, owner, action, source)
         await _check_dashboard(hass, client, owner, action)
         await _check_simulation(hass, entry, client, owner, action)
         await _check_planner(hass, entry, client, owner, action)
@@ -308,6 +310,163 @@ async def test_setup_and_services(tmp_path, monkeypatch):
             await action("get_parking")
     finally:
         await hass.async_stop(force=True)
+
+
+async def _check_return(hass, entry, client, owner, action, source):
+    """Real HA registries, user, sensor transitions, notification events and private store."""
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import EventOrigin
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    runtime = entry.runtime_data
+    entries = hass.config_entries.async_entries
+    lookup = hass.config_entries.async_get_entry
+    now = datetime.now(ISRAEL)
+    active = replace(PARKED, start=now - timedelta(minutes=5), end=now + timedelta(hours=1), server_time=now)
+    service = "mobile_app_test_" + source
+    device_id = "demo_" + source
+    phone = ConfigEntry(
+        domain="mobile_app",
+        title=source,
+        state=ConfigEntryState.LOADED,
+        version=1,
+        minor_version=1,
+        discovery_keys={},
+        options={},
+        source="user",
+        unique_id=device_id,
+        subentries_data=(),
+        data={
+            "user_id": owner.user_id,
+            "device_id": device_id,
+            "device_name": "test_" + source,
+            "os_name": "iOS" if source == "ios" else "Android",
+            "model": "iPhone" if source == "ios" else "Mobile",
+            "webhook_id": "test_" + source,
+        },
+    )
+    messages = []
+
+    async def notify(call):
+        messages.append(call.data)
+
+    async def reply(choice, *, wrong=False):
+        token = next(
+            a["action"] for a in messages[-1]["data"]["actions"] if a["action"].endswith("_" + choice)
+        )
+        data = {"action": token}
+        if source != "ios" or wrong:
+            data["device_id"] = "other" if wrong else device_id
+        hass.bus.async_fire("mobile_app_notification_action", data, EventOrigin.remote, context=owner)
+        await hass.async_block_till_done()
+
+    def with_phone(domain=None, *args, **kwargs):
+        return [phone] if domain == "mobile_app" else entries(domain, *args, **kwargs)
+
+    async def stop(*args):
+        client.active.return_value = []
+        client.app_active.return_value = []
+
+    hass.services.async_register("notify", service, notify)
+    person = er.async_get(hass).async_get_or_create(
+        "person", "person", "linked", suggested_object_id="driver"
+    )
+    hass.states.async_set(person.entity_id, "unknown", {"user_id": owner.user_id, "friendly_name": "Driver"})
+    with (
+        patch.object(hass.config_entries, "async_entries", new=with_phone),
+        patch.object(
+            hass.config_entries,
+            "async_get_entry",
+            new=lambda key: phone if key == phone.entry_id else lookup(key),
+        ),
+        patch.object(client, "active", new=AsyncMock(return_value=[])),
+        patch.object(client, "app_active", new=AsyncMock(return_value=[])),
+        patch.object(client, "change", new=AsyncMock(side_effect=stop)) as change,
+        patch.dict(runtime._completed, clear=True),
+    ):
+        device = dr.async_get(hass).async_get_or_create(
+            config_entry_id=phone.entry_id, identifiers={("mobile_app", device_id)}, name=source
+        )
+        bt = "AA:BB:CC:11:22:33 (Family car)"
+        if source != "ios":
+            sensor = er.async_get(hass).async_get_or_create(
+                "sensor" if source == "bluetooth" else "binary_sensor",
+                "mobile_app",
+                phone.data["webhook_id"]
+                + ("_bluetooth_connection" if source == "bluetooth" else "_android_auto"),
+                suggested_object_id="renamed_" + source,
+                device_id=device.id,
+                config_entry=phone,
+            )
+            hass.states.async_set(
+                sensor.entity_id,
+                "0" if source == "bluetooth" else "off",
+                {"paired_devices": [bt], "connected_paired_devices": []},
+            )
+        info = await action("fleet", context=owner)
+        [mobile] = info["phones"]
+        assert mobile["platform"] == ("ios" if source == "ios" else "android")
+        assert any(p["person_id"] == person.entity_id for p in info["people"])
+        assert "AA:BB" not in str(info)
+        options = dict(
+            vehicle=VEHICLE,
+            context=owner,
+            confirm=True,
+            return_source=source,
+            person_id=person.entity_id,
+            phone_id=phone.entry_id,
+            bluetooth_id=mobile["bluetooth_devices"][0]["id"] if source == "bluetooth" else "",
+        )
+        assert (await action("vehicle_settings", **options))["verified"]
+        await hass.async_block_till_done()
+        assert runtime.fleet.bindings[VEHICLE]["source"] == source
+        if source == "ios":
+            assert await action("car_connected", vehicle=VEHICLE, context=owner) == {"received": True}
+            assert not messages
+            with pytest.raises(vol.Invalid):
+                await action("car_connected", vehicle=VEHICLE, confirm=True, context=owner)
+        client.active.return_value = client.app_active.return_value = [active]
+        await action("get_parking")
+        if source == "ios":
+            await hass.services.async_call(
+                "cello", "car_connected", {"vehicle": VEHICLE}, blocking=True, context=owner
+            )
+        else:
+            hass.states.async_set(
+                sensor.entity_id,
+                "1" if source == "bluetooth" else "on",
+                {"paired_devices": [bt], "connected_paired_devices": [bt]},
+            )
+        await hass.async_block_till_done()
+        assert len(messages) == 1 and len(messages[0]["data"]["actions"]) == 3
+        await reply("stop", wrong=True)
+        assert len(messages) == 1
+        await reply("stop")
+        change.assert_not_awaited()
+        assert len(messages) == 2 and len(messages[1]["data"]["actions"]) == 2
+        await reply("confirm")
+        change.assert_awaited_once_with("stop_parking", VEHICLE, 4, 2, active, None)
+        assert len(messages) == 3 and "החניה הסתיימה" in messages[-1]["title"]
+        assert not runtime.data and runtime.last_result["status"] == "verified"
+        assert (
+            await action(
+                "vehicle_settings",
+                context=owner,
+                vehicle=VEHICLE,
+                confirm=True,
+                person_id="",
+                phone_id="",
+                return_source="off",
+                bluetooth_id="",
+            )
+        )["verified"]
+        await hass.async_block_till_done()
+        assert not runtime.car_return._watch and not runtime.car_return._pending
+    hass.services.async_remove("notify", service)
+    hass.states.async_remove(person.entity_id)
+    if source != "ios":
+        hass.states.async_remove(sensor.entity_id)
 
 
 async def _check_manual_renewal(hass, entry, client, owner, action):

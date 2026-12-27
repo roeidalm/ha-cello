@@ -15,9 +15,9 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.storage import Store
 
 from .api import CelloError, _rows
+from .car_links import SOURCES, mobile_phone, person_matches, phone_options, resolve_link, valid_binding
 from .planning_services import CONSENT
 from .preferences import _has_storage
-from .simulation import _phone
 from .vehicles_api import change_vehicle, list_vehicles, normalize_nickname, normalize_vehicle
 
 if TYPE_CHECKING:
@@ -43,6 +43,9 @@ FLEET_SERVICES = {
         **CONSENT,
         vol.Optional("default_vehicle"): bool,
         vol.Optional("phone_id"): str,
+        vol.Optional("person_id"): str,
+        vol.Optional("return_source"): vol.In(SOURCES),
+        vol.Optional("bluetooth_id"): str,
     },
     "set_renewal": {**CAR, **CONSENT, vol.Required("enabled"): bool},
 }
@@ -52,6 +55,7 @@ OWNER = "הרכב משויך למשתמש אחר. יש לבדוק את השיו�
 BAD_STORE = "לא ניתן לאמת את שיוכי הרכבים. יש לבדוק את האחסון בשרת."
 LABELS = {"add": "הוספת רכב", "rename": "עדכון כינוי", "delete": "הסרת רכב"}
 STORE_ERRORS = (HomeAssistantError, ValueError, TypeError, OSError, NotImplementedError)
+_LINK_FIELDS = {"phone_id", "person_id", "return_source", "bluetooth_id"}
 
 
 @dataclass(frozen=True, repr=False)
@@ -64,6 +68,20 @@ class Review:
     deadline: float
 
 
+def _unique_signals(bindings: dict) -> bool:
+    # Android Auto reports any car. A given paired Bluetooth device identifies a specific car.
+    by_phone: dict[str, set[str | None]] = {}
+    for link in bindings.values():
+        if link.get("source") not in ("android_auto", "bluetooth"):
+            continue
+        signals = by_phone.setdefault(link["phone"], set())
+        device = link.get("bluetooth")
+        if device in signals or None in signals or (device is None and signals):
+            return False
+        signals.add(device)
+    return True
+
+
 def _decode(data: dict) -> tuple[dict, dict]:
     if not isinstance(data, dict) or set(data) != {"defaults", "bindings"}:
         raise ValueError
@@ -74,10 +92,10 @@ def _decode(data: dict) -> tuple[dict, dict]:
         if not all(isinstance(v, str) and v for v in (owner, car)):
             raise ValueError
     for car, binding in bindings.items():
-        if not isinstance(binding, dict) or set(binding) != {"owner", "phone"}:
+        if not isinstance(car, str) or not car or not valid_binding(binding):
             raise ValueError
-        if not all(isinstance(v, str) and v for v in (car, *binding.values())):
-            raise ValueError
+    if not _unique_signals(bindings):
+        raise ValueError
     return defaults, bindings
 
 
@@ -124,8 +142,11 @@ class Fleet:
             raise ServiceValidationError(BAD_STORE)
         if vehicle in self.mutating:
             raise ServiceValidationError(BUSY)
-        if (binding := self.bindings.get(vehicle)) and binding["owner"] != user_id:
-            raise ServiceValidationError(OWNER)
+        if binding := self.bindings.get(vehicle):
+            if binding["owner"] != user_id:
+                raise ServiceValidationError(OWNER)
+            if binding.get("person") and not person_matches(self.c.hass, user_id, binding["person"]):
+                raise ServiceValidationError("שיוך האדם השתנה. יש לבדוק את הגדרות הרכב.")
 
     async def _phones(self) -> list[dict]:
         hass = self.c.hass
@@ -137,7 +158,7 @@ class Fleet:
             user = await hass.auth.async_get_user(owner)
             if not user or not user.is_active or not user.is_admin:
                 continue
-            if pair := _phone(hass, owner, app.entry_id):
+            if pair := mobile_phone(hass, owner, app.entry_id):
                 phones.append(
                     {
                         "user_id": owner,
@@ -145,9 +166,28 @@ class Fleet:
                         "user_name": user.name or "",
                         "phone_name": app.data["device_name"],
                         "service": pair[1],
+                        **phone_options(hass, app),
                     }
                 )
         return phones
+
+    async def _people(self) -> list[dict]:
+        hass = self.c.hass
+        people = []
+        for state in hass.states.async_all("person"):
+            owner = state.attributes.get("user_id")
+            if not isinstance(owner, str) or not owner:
+                continue
+            user = await hass.auth.async_get_user(owner)
+            if user and user.is_active and user.is_admin and person_matches(hass, owner, state.entity_id):
+                people.append(
+                    {
+                        "person_id": state.entity_id,
+                        "user_id": owner,
+                        "name": state.attributes.get("friendly_name") or user.name or state.entity_id,
+                    }
+                )
+        return people
 
     async def check_owner(self, vehicle: str, user_id: str) -> dict | None:
         self.authorize(vehicle, user_id)
@@ -161,7 +201,7 @@ class Fleet:
                 binding == self.bindings.get(vehicle)
             ):
                 return phone
-        raise ServiceValidationError("האייפון המשויך לרכב אינו זמין. יש לבדוק את השיוך.")
+        raise ServiceValidationError("הטלפון המשויך לרכב אינו זמין. יש לבדוק את השיוך.")
 
     def _dependencies(self, vehicle: str) -> list[dict]:
         return [
@@ -217,6 +257,9 @@ class Fleet:
                     },
                     "assigned_user": binding.get("owner"),
                     "phone_id": binding.get("phone"),
+                    "person_id": binding.get("person"),
+                    "return_source": binding.get("source", "off"),
+                    "bluetooth_id": binding.get("bluetooth"),
                     "removable": not reason,
                     "reason": reason,
                     "totals": asdict(c.stats.summary(c.data or [], vehicle)),
@@ -226,6 +269,7 @@ class Fleet:
             "cars": cars,
             "pending": catalog.get("pending") or [],
             "default_vehicle": default if default in c.vehicles else None,
+            "people": await self._people(),
             "phones": [{k: v for k, v in p.items() if k != "service"} for p in phones],
             "user_id": owner,
             "auth_issue": c.journal.auth_issue,
@@ -344,9 +388,44 @@ class Fleet:
                 "message": "ממתין לאישור ב־Cello." if pending else "השינוי אומת ברשימת הרכבים של Cello.",
             }
 
+    async def _new_link(self, data: dict, current: dict | None) -> dict | None:
+        """Resolve all IDs on the server. Old cards cannot silently drop a Person or change the source."""
+        if "phone_id" not in data:
+            raise ServiceValidationError("יש לבחור טלפון להתראות.")
+        if current and current.get("person") and not {"person_id", "return_source"}.issubset(data):
+            raise ServiceValidationError(STALE)
+        phone = data["phone_id"]
+        person = data.get("person_id", "")
+        source = data.get("return_source", "off")
+        bluetooth = data.get("bluetooth_id", "")
+        if not phone:
+            if person or source != "off" or bluetooth:
+                raise ServiceValidationError("יש לבחור טלפון מתאים לאדם ולמקור הזיהוי.")
+            return None
+        row = next((p for p in await self._phones() if p["phone_id"] == phone), None)
+        if not row:
+            raise ServiceValidationError("לא נמצא טלפון זמין של מנהל פעיל.")
+        pair = {"owner": row["user_id"], "phone": phone}
+        if person:
+            if not person_matches(self.c.hass, pair["owner"], person):
+                raise ServiceValidationError("האדם והטלפון חייבים להיות משויכים לאותו משתמש.")
+            pair["person"] = person
+        if source != "off":
+            pair["source"] = source
+        if bluetooth:
+            pair["bluetooth"] = bluetooth
+        if not valid_binding(pair):
+            raise ServiceValidationError("יש לבדוק את האדם, הטלפון ומקור הזיהוי.")
+        if source != "off":
+            if not await resolve_link(self.c.hass, pair):
+                raise ServiceValidationError("מקור הזיהוי אינו זמין בטלפון שנבחר.")
+            if bluetooth and not any(device["id"] == bluetooth for device in row["bluetooth_devices"]):
+                raise ServiceValidationError("יש לבחור התקן Bluetooth מרשימת הטלפון.")
+        return pair
+
     async def settings(self, vehicle: str, owner: str, data: dict) -> None:
-        if not {"default_vehicle", "phone_id"}.intersection(data):
-            raise ServiceValidationError("יש לבחור ברירת מחדל או אייפון.")
+        if not (_LINK_FIELDS | {"default_vehicle"}).intersection(data):
+            raise ServiceValidationError("יש לבחור ברירת מחדל או טלפון.")
         defaults, bindings = self.defaults.copy(), self.bindings.copy()
         if "default_vehicle" in data:
             if data["default_vehicle"]:
@@ -355,16 +434,10 @@ class Fleet:
                 defaults.pop(owner)
             else:
                 raise ServiceValidationError(STALE)
-        if "phone_id" in data:
-            phone = data["phone_id"]
-            pair = None
-            if phone:
-                row = next((p for p in await self._phones() if p["phone_id"] == phone), None)
-                if not row:
-                    raise ServiceValidationError("לא נמצא אייפון זמין של מנהל פעיל.")
-                pair = {"owner": row["user_id"], "phone": phone}
-            if pair != bindings.get(vehicle):
-                current = bindings.get(vehicle)
+        if _LINK_FIELDS.intersection(data):
+            current = bindings.get(vehicle)
+            pair = await self._new_link(data, current)
+            if pair != current:
                 if current and current["owner"] != owner:
                     previous = await self.c.hass.auth.async_get_user(current["owner"])
                     if previous and previous.is_active and previous.is_admin:
@@ -373,16 +446,21 @@ class Fleet:
                     if (
                         not self.c.last_update_success
                         or any(p.vehicle == vehicle for p in self.c.data or [])
+                        or (self.c.stop_request and self.c.stop_request.parking.vehicle == vehicle)
                         or self.c.has_offer(vehicle)
                     ):
                         raise ServiceValidationError("יש להמתין עד שאין חניה או הצעה פעילה לרכב.")
                     if any(
-                        not pair or any(d[k] != v for k, v in pair.items())
+                        not pair or any(d.get(k) != pair[k] for k in ("owner", "phone"))
                         for d in self._dependencies(vehicle)
                     ):
                         raise ServiceValidationError("שיוך אחר נמצא בשימוש בהארכה, בתזמון או בזיהוי חניה.")
                     if pair:
                         bindings[vehicle] = pair
+                        if not _unique_signals(bindings):
+                            raise ServiceValidationError(
+                                "למספר רכבים באותו טלפון יש לבחור התקן Bluetooth שונה לכל רכב."
+                            )
                     else:
                         bindings.pop(vehicle)
                     await self._save(defaults, bindings)

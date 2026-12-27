@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import EventOrigin
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.cello import automatic
@@ -83,7 +85,10 @@ class Simulation:
         self.c.renewal.from_phone = AsyncMock(side_effect=self.renew)
         self.c.async_refresh = AsyncMock()
         self.phone = SimpleNamespace(
-            entry_id="test-phone", disabled_by=None, data={"user_id": OWNER, "device_name": "Test phone"}
+            entry_id="test-phone",
+            disabled_by=None,
+            state=ConfigEntryState.LOADED,
+            data={"user_id": OWNER, "device_name": "Test phone", "os_name": "iOS", "model": "iPhone"},
         )
         self.c.hass.config_entries.async_entries.return_value = [self.phone]
         self.c.hass.services.has_service.side_effect = lambda d, s: (d, s) == ("notify", PHONE)
@@ -146,9 +151,13 @@ class Simulation:
         assert all(a["authenticationRequired"] for a in actions)
         return {a["action"].rsplit("_", 1)[-1]: a["action"] for a in actions}
 
-    async def press(self, action, user=OWNER, parent=None):
+    async def press(self, action, user=OWNER, parent=None, **fields):
         await self.auto.mobile(
-            SimpleNamespace(data={"action": action}, context=SimpleNamespace(user_id=user, parent_id=parent))
+            SimpleNamespace(
+                data={"action": action, **fields},
+                context=SimpleNamespace(user_id=user, parent_id=parent),
+                origin=EventOrigin.remote,
+            )
         )
 
     async def offer(self):
@@ -206,6 +215,22 @@ async def test_prompt_then_exactly_one_checked_renewal(sim):
     sim.c.renewal.from_phone.assert_awaited_once()
     sim.c.change.assert_not_awaited()
     assert sim.send.await_count == 2
+
+
+async def test_android_only_bound_companion_can_respond_to_renewal(sim):
+    sim.phone.data.update(os_name="Android", model="Synthetic", device_id="registered-device")
+    await sim.at(PROMPT, SESSION)
+    restart = sim.actions()["restart"]
+    data = sim.send.await_args.args[2]["data"]
+    assert data["url"] == data["clickAction"] == automatic.DASHBOARD
+    for fields in ({}, {"device_id": "other-device"}, {"device_id": sim.phone.entry_id}):
+        await sim.press(restart, **fields)
+        assert sim.auto.status == "asking"
+    await sim.press(restart, device_id="registered-device")
+    assert sim.auto.status == "approved"
+    sim.assert_no_attempts()
+    await sim.at(EXTEND, SESSION)
+    sim.c.renewal.from_phone.assert_awaited_once()
 
 
 async def test_no_answer_sends_only_one_reminder_and_ignores_late_approval(sim):
@@ -606,7 +631,9 @@ async def test_enabling_requires_owned_phone_and_car(sim, problem):
     if problem == "other_user":
         sim.phone.data["user_id"] = "other"
     elif problem == "two_devices":
-        other = SimpleNamespace(entry_id="other-phone", disabled_by=None, data=sim.phone.data)
+        other = SimpleNamespace(
+            entry_id="other-phone", disabled_by=None, state=ConfigEntryState.LOADED, data=sim.phone.data
+        )
         sim.c.hass.config_entries.async_entries.return_value = [sim.phone, other]
     elif problem == "unregistered_car":
         sim.c.vehicles = []

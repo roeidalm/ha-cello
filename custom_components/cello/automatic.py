@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -14,14 +13,14 @@ from uuid import uuid4
 
 from homeassistant.auth.models import User
 from homeassistant.components import persistent_notification
-from homeassistant.core import CoreState, callback
+from homeassistant.core import CoreState, EventOrigin, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
-from homeassistant.util import slugify
 
 from .api import ISRAEL, CelloError, Parking
+from .car_links import mobile_phone, platform
 from .hours import Window, opening_after_close, rate_for_day, valid_start, window
 from .preferences import SpendingBlocked, _has_storage
 
@@ -40,6 +39,33 @@ PENDING = ("asking", "approved")
 NEXT = ("offer", "scheduled")
 STORE_ERRORS = (HomeAssistantError, OSError, ValueError, TypeError, KeyError, NotImplementedError)
 BAD_STORAGE = "לא ניתן לאמת את שמירת ההארכות או התזמונים. יש לבדוק את החניה ואת האחסון בשרת."
+
+
+def dashboard_data(tag: str) -> dict[str, str]:
+    """Open this integration from both Android and iOS notification bodies."""
+    return {"url": DASHBOARD, "clickAction": DASHBOARD, "tag": tag}
+
+
+def valid_mobile_reply(hass, event, owner: str | None, phone: str | None) -> bool:
+    """Check the Companion webhook registration in addition to a one-use action token."""
+    if (
+        not owner
+        or not phone
+        or getattr(event, "origin", None) is not EventOrigin.remote
+        or event.context.user_id != owner
+        or event.context.parent_id
+    ):
+        return False
+    pair = mobile_phone(hass, owner, phone)
+    if not pair:
+        return False
+    app, _ = pair
+    # Android reports the mobile_app registration ID, not the HA device registry ID.
+    # Current iOS action events omit this field. Require an exact match whenever supplied.
+    if platform(app) == "ios" and "device_id" not in event.data:
+        return True
+    device = app.data.get("device_id")
+    return isinstance(device, str) and bool(device.strip()) and event.data.get("device_id") == device
 
 
 class ApprovalStorageError(HomeAssistantError):
@@ -273,19 +299,10 @@ class AutoParking:
         self._arm()
 
     def _phones(self, owner: str) -> dict[str, str]:
-        services = [
-            (entry, slugify("mobile_app_" + entry.data["device_name"]))
-            for entry in self.hass.config_entries.async_entries("mobile_app")
-            if not entry.disabled_by and entry.data.get("device_name")
-        ]
-        counts = Counter(service for _, service in services)
         return {
-            entry.entry_id: service
-            for entry, service in services
-            if owner
-            and entry.data.get("user_id") == owner
-            and counts[service] == 1
-            and self.hass.services.has_service("notify", service)
+            entry.entry_id: pair[1]
+            for entry in self.hass.config_entries.async_entries("mobile_app")
+            if entry.data.get("user_id") == owner and (pair := mobile_phone(self.hass, owner, entry.entry_id))
         }
 
     async def phone_for(self, owner: str, expected: str | None = None) -> str:
@@ -540,7 +557,7 @@ class AutoParking:
         phone = self._phones(owner).get(device)
         if not phone:
             return False
-        extra = {"url": DASHBOARD, "tag": self._tag}
+        extra = dashboard_data(self._tag)
         if actions:
             extra["actions"] = [
                 {"action": f"CELLO_{self.state['nonce']}_{k}", "title": v, "authenticationRequired": True}
@@ -634,8 +651,7 @@ class AutoParking:
             not nonce
             or not isinstance(action, str)
             or action not in (f"CELLO_{nonce}_{choice}" for choice in choices)
-            or event.context.user_id != self.state.get("owner")
-            or event.context.parent_id
+            or not valid_mobile_reply(self.hass, event, self.state.get("owner"), self.state.get("phone"))
         ):
             return
         try:

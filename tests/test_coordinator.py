@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
@@ -758,7 +759,12 @@ async def test_explicit_provider_error_is_not_retried_or_exposed(parking):
 
 
 def _install_phone(parking, name="test", owner="testuser"):
-    phone = Mock(entry_id=name, disabled_by=None, data={"user_id": owner, "device_name": name})
+    phone = Mock(
+        entry_id=name,
+        disabled_by=None,
+        state=ConfigEntryState.LOADED,
+        data={"user_id": owner, "device_name": name, "os_name": "iOS", "model": "iPhone"},
+    )
     parking.hass.config_entries.async_entries.return_value.append(phone)
     parking.hass.services.has_service.return_value = True
     return phone

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from time import monotonic
@@ -38,6 +38,7 @@ from .journal import EXTENSION_REASONS, TARIFF_WARNING, Journal
 from .manual_renewal import ManualRenewal
 from .planner import Planner
 from .preferences import Preferences, SpendingBlocked
+from .return_to_car import CarReturn
 from .simulation import ParkingSimulation
 
 _LOGGER = logging.getLogger(__name__)
@@ -106,6 +107,7 @@ class StopRequest:
     user_id: str
     deadline: float
     expires_at: datetime
+    mobile_check: Callable[[Parking], Awaitable[bool]] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, repr=False)
@@ -141,6 +143,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         self.auto = FleetAuto(self)
         self.planner = Planner(self)
         self.simulation = ParkingSimulation(self)
+        self.car_return = CarReturn(self)
         self.journal = Journal(self)
         self.preferences = Preferences(self)
         self.vehicles: list[str] = []
@@ -197,6 +200,7 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
 
     @callback
     def dismiss(self) -> None:
+        self.car_return.close()
         self.checkout.clear()
         self.renewal.pending = None
         self._clear_stop()
@@ -752,14 +756,24 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
         elif self.has_offer(vehicle):
             raise ServiceValidationError("Review or cancel the pending Cello offer first")
         self._clear_offer(vehicle)
-        if action == "stop_parking" and (
-            not approval
-            or not before
-            or _identity(before) != _identity(approval.parking)
-            or self.vehicle != vehicle
-            or monotonic() >= approval.deadline
-        ):
-            raise ServiceValidationError("Stop approval expired or the session changed")
+        if action == "stop_parking":
+            if (
+                not approval
+                or not before
+                or _identity(before) != _identity(approval.parking)
+                or monotonic() >= approval.deadline
+            ):
+                raise ServiceValidationError("Stop approval expired or the session changed")
+            if approval.mobile_check is None:
+                if self.vehicle != vehicle:
+                    raise ServiceValidationError("Stop approval expired or the session changed")
+            elif (
+                notification_source != "return_to_car"
+                or not await approval.mobile_check(before)
+                or monotonic() >= approval.deadline
+            ):
+                raise ServiceValidationError("The return prompt or the active session changed")
+            self.fleet.authorize(vehicle, approval.user_id)
         self._cooldown[vehicle] = monotonic() + 60
         self._result(action, vehicle, "checking")
         try:
@@ -782,8 +796,14 @@ class CelloCoordinator(DataUpdateCoordinator[list[Parking]]):
             await self._finish_action(action, vehicle, "unverified", notification_source, user_id, issue)
             raise
         await self._finish_action(action, vehicle, "verified", notification_source, user_id)
-        await self.journal.connected(self.data)
-        await self.stats.update(self.client, self.data, self.city_id, self.zone_id, self.schedules)
+        try:
+            await self.journal.connected(self.data)
+            await self.stats.update(self.client, self.data, self.city_id, self.zone_id, self.schedules)
+        except (CelloError, HomeAssistantError, OSError) as exc:
+            if notification_source != "return_to_car":
+                raise
+            # A delayed report cannot invalidate a stop already verified against both Cello views.
+            _LOGGER.warning("Could not refresh totals after a verified mobile stop (%s)", type(exc).__name__)
         self.async_update_listeners()
         return result
 

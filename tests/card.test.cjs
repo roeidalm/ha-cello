@@ -998,9 +998,9 @@ test("renewal prompts, one-time consent and reminders are distinct for the selec
   const profile = profiles[secondCar];
   profile.prompt_at = "2030-02-07T17:12:00+02:00";
   profile.extends_at = "2030-02-07T17:37:00+02:00";
-  assert.match(card.renewal(), /בקשת אישור ב־17:12.*רק באישור חד־פעמי באייפון.*17:37.*תזכורת בלבד/s);
+  assert.match(card.renewal(), /בקשת אישור ב־17:12.*רק באישור חד־פעמי בטלפון.*17:37.*תזכורת בלבד/s);
   profile.status = "asking";
-  assert.match(card.renewal(), /ממתינה לאישור באייפון.*ללא תשובה.*ללא חיוב נוסף.*data-do="skip"/s);
+  assert.match(card.renewal(), /ממתינה לאישור בטלפון.*ללא תשובה.*ללא חיוב נוסף.*data-do="skip"/s);
   profile.status = "approved";
   assert.match(card.renewal(), /התקבל אישור חד־פעמי.*17:37.*לחיוב.*בתשלום.*ביטול ההארכה שאושרה/s);
   assert.doesNotMatch(card.renewal(), /ללא תשובה/);
@@ -1019,19 +1019,19 @@ test("renewal prompts, one-time consent and reminders are distinct for the selec
   assert.deepEqual(calls, []);
 });
 
-test("a recurring plan enables prompts only, requiring a separate iPhone approval for each restart", async () => {
+test("a recurring plan enables prompts only, requiring a separate phone approval for each restart", async () => {
   const { card } = garage();
   card.draft = { ...place, vehicle: secondCar, weekly: true, weekdays: [5], time: "opening",
     date: "2030-02-08", auto_extend: true, reminder_minutes: 0 };
   card.cities = card.zones = card.tariffs = [];
   card.drawForm();
-  assert.match(card.html, /name="auto_extend" checked.*לבקש באייפון אישור לכל הארכה/s);
+  assert.match(card.html, /name="auto_extend" checked.*לבקש בטלפון אישור לכל הארכה/s);
   card.read = async (service, args) => {
     assert.equal(service, "preview_plan");
     return { ...args, next_at: next, rates: [], location: "מערב" };
   };
   await card.reviewSchedule();
-  assert.match(card.html, /בקשות הארכה באייפון.*30 דקות.*אישור חד־פעמי.*5 דקות.*תזכורת בלבד.*ללא חיוב נוסף/s);
+  assert.match(card.html, /בקשות הארכה בטלפון.*30 דקות.*אישור חד־פעמי.*5 דקות.*תזכורת בלבד.*ללא חיוב נוסף/s);
   card.draft.auto_extend = false;
   await card.reviewSchedule();
   assert.doesNotMatch(card.html, /אישור חד־פעמי|תזכורת בלבד/);
@@ -1040,7 +1040,7 @@ test("a recurring plan enables prompts only, requiring a separate iPhone approva
 test("renewal settings and decisions use explicit vehicles and reject stale requests", async () => {
   const { card, states, calls, profiles } = garage();
   await card.action("switch", firstCar);
-  assert.match(card.html, /000001.*30 דקות.*אייפון.*5 דקות.*תזכורת בלבד.*הפעלת בקשות אישור/s);
+  assert.match(card.html, /000001.*30 דקות.*טלפון.*5 דקות.*תזכורת בלבד.*הפעלת בקשות אישור/s);
   states["select.cello_vehicle"].state = secondCar;
   await assert.rejects(card.action("enable"), /השתנו/);
   await assert.rejects(card.action("skip", firstCar), /השתנתה/);
@@ -1344,7 +1344,10 @@ test("default and notification phone review preserves existing renewal and rejec
   await card.action("reviewSettings");
   await card.action("saveSettings");
   assert.deepEqual(calls, [
-    ["vehicle_settings", { vehicle: secondCar, phone_id: "phone", default_vehicle: true, confirm: true }],
+    ["vehicle_settings", {
+      vehicle: secondCar, phone_id: "phone", person_id: "", return_source: "off", bluetooth_id: "",
+      default_vehicle: true, confirm: true,
+    }],
   ]);
 });
 
@@ -1358,6 +1361,184 @@ test("no cars and expired login stay visible without automatic selections or par
   await card.action("fleet");
   assert.match(card.html, /אין רכבים.*הוספת רכב/s);
   assert.deepEqual(calls, []);
+});
+
+async function returnGarage(link = {}) {
+  const scene = garage();
+  const { card, inputs, data, sessions, states } = scene;
+  sessions.shift();
+  states["binary_sensor.cello_parking_active"].state = "off";
+  states["switch.cello_parking_detection"] = { state: "off" };
+  Object.assign(data.cars[0], link);
+  data.people = [
+    { person_id: "person.demo", user_id: "admin", name: "נהג <בדיקה>" },
+    { person_id: "person.other", user_id: "other", name: "נהגת נוספת" },
+  ];
+  data.phones[0].platform = "ios";
+  data.phones.push({
+    user_id: "admin", phone_id: "android", platform: "android", phone_name: "דגם <א>", user_name: "מנהל",
+    bluetooth_available: true, android_auto_available: true,
+    bluetooth_devices: [{ id: "one", name: "יחידה <א>" }, { id: "two", name: "יחידה ב" }],
+  }, { user_id: "other", phone_id: "other", platform: "ios", phone_name: "טלפון אחר" });
+  await card.action("manageCar", firstCar);
+  inputs["[name=preferred]"] = { checked: false };
+  async function choose(name, value) {
+    await card.change({ name, value });
+    for (const [key, selected] of Object.entries(card.vehicleDraft.values)) {
+      const field = key === "phone_id" ? "phone" : key;
+      inputs["[name=" + field + "]"].value = selected;
+    }
+  }
+  return { ...scene, choose };
+}
+
+test("iOS return signal needs explicit opt-in, explains Shortcuts and copies only the linked car data", async () => {
+  const { card, choose, inputs, calls } = await returnGarage({ phone_id: "phone", assigned_user: "admin" });
+  assert.equal(inputs["[name=return_source]"].disabled, true);
+  assert.match(card.html, /name="person_id".*נהג &lt;בדיקה&gt;.*value="off" selected/s);
+  assert.doesNotMatch(card.html, /cello\.car_connected/);
+  await choose("person_id", "person.demo");
+  assert.equal(inputs["[name=return_source]"].disabled, false);
+  assert.doesNotMatch(card.html, /טלפון אחר|Android Auto/);
+  await choose("return_source", "ios");
+  assert.match(card.html, /CarPlay.*רכב אחד בלבד.*לכמה רכבים.*Bluetooth.*לפי שמו.*Run Immediately.*Perform Action.*cello\.car_connected/s);
+  assert.match(card.html, /\{&quot;vehicle&quot;:&quot;000001&quot;\}/);
+  assert.match(card.html, /סיום חניה.*עדיין חונה.*הזכר בעוד 5 דקות.*אישור סיום החניה.*בלי תשובה אין שינוי/s);
+  let selected = false;
+  inputs["[name=connectionData]"] = { focus() {}, select() { selected = true; } };
+  await card.action("copyConnection", "connectionData");
+  assert.equal(selected, true);
+  assert.deepEqual(calls, []);
+  await card.action("reviewSettings");
+  assert.match(card.html, /נהג &lt;בדיקה&gt;.*קיצורי דרך באייפון.*שמירת הגדרות/s);
+  await card.action("settingsBack");
+  assert.match(card.html, /value="ios" selected/);
+  await assert.rejects(card.action("saveSettings"));
+  await card.action("reviewSettings");
+  assert.deepEqual(calls, []);
+  await card.action("saveSettings");
+  await assert.rejects(card.action("saveSettings"));
+  assert.deepEqual(calls, [["vehicle_settings", {
+    vehicle: firstCar, phone_id: "phone", person_id: "person.demo", return_source: "ios",
+    bluetooth_id: "", confirm: true,
+  }]]);
+});
+
+test("Android picks exactly one Bluetooth device, keeps Android Auto distinct and leaves location simulation on iOS", async () => {
+  const { card, choose, calls, data } = await returnGarage({ person_id: "person.demo", phone_id: "android" });
+  assert.match(card.html, /value="off" selected.*Bluetooth.*Android Auto/s);
+  assert.doesNotMatch(card.html, /קיצורי דרך/);
+  assert.match(card.detectionPanel(), /באייפון בלבד.*Android Auto/s);
+  assert.doesNotMatch(card.detectionPanel(), /data-do="detectSwitch"/);
+  await assert.rejects(card.action("detectSwitch"), /באייפון בלבד/);
+  await choose("return_source", "bluetooth");
+  assert.match(card.html, /name="bluetooth_id".*יחידה &lt;א&gt;.*יחידה ב/s);
+  await assert.rejects(card.action("reviewSettings"), /יש לבחור את מכשיר/);
+  await choose("bluetooth_id", "two");
+  await card.action("reviewSettings");
+  assert.match(card.html, /מכשיר Bluetooth.*יחידה ב/s);
+  await card.action("settingsBack");
+  await choose("return_source", "android_auto");
+  assert.equal(card.vehicleDraft.values.bluetooth_id, "");
+  assert.match(card.html, /רק אם הטלפון מתחבר.*לרכב הזה בלבד/);
+  assert.doesNotMatch(card.html, /name="bluetooth_id"/);
+  await card.action("reviewSettings");
+  data.phones[1].android_auto_available = false;
+  await assert.rejects(card.action("saveSettings"), /אינו זמין/);
+  assert.deepEqual(calls, []);
+  await card.action("manageCar", firstCar);
+  await choose("return_source", "bluetooth");
+  await choose("bluetooth_id", "one");
+  await card.action("reviewSettings");
+  await card.action("saveSettings");
+  assert.deepEqual(calls, [["vehicle_settings", {
+    vehicle: firstCar, phone_id: "android", person_id: "person.demo",
+    return_source: "bluetooth", bluetooth_id: "one", confirm: true,
+  }]]);
+});
+
+test("a shared Android phone can use distinct Bluetooth devices but never combine them with Android Auto", async () => {
+  for (const [existing, proposed] of [
+    ["android_auto", "bluetooth"], ["bluetooth", "android_auto"],
+    ["android_auto", "android_auto"], ["bluetooth", "bluetooth"],
+  ]) {
+    const { data, card, choose, calls } = await returnGarage({ phone_id: "android", person_id: "person.demo" });
+    Object.assign(data.cars[1], {
+      phone_id: "android", return_source: existing, bluetooth_id: existing === "bluetooth" ? "two" : null,
+    });
+    await choose("return_source", proposed);
+    if (proposed === "bluetooth") await choose("bluetooth_id", "one");
+    if (existing === "bluetooth" && proposed === "bluetooth") {
+      await card.action("reviewSettings");
+      await card.action("saveSettings");
+      assert.equal(calls[0][1].bluetooth_id, "one");
+    } else {
+      await assert.rejects(card.action("reviewSettings"), /מכשיר Bluetooth שונה/);
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+
+test("missing mobile sensors and people cannot hijack return alerts or silently enable a source", async () => {
+  const { data, card, choose, calls } = await returnGarage();
+  data.phones[1].bluetooth_available = data.phones[1].android_auto_available = false;
+  await choose("person_id", "person.demo");
+  await choose("phone", "other");
+  await assert.rejects(card.action("reviewSettings"), /אותו משתמש/);
+  await choose("phone", "android");
+  for (const source of ["bluetooth", "android_auto", "ios", "bad"]) {
+    await choose("return_source", source);
+    if (source === "bluetooth") assert.match(card.html, /Bluetooth Connection/);
+    if (source === "android_auto") assert.match(card.html, /הפעילו את חיישן Android Auto/);
+    await assert.rejects(card.action("reviewSettings"), /אינו זמין/);
+  }
+  await choose("phone", "phone");
+  assert.equal(card.vehicleDraft.values.return_source, "off");
+  await choose("person_id", "person.other");
+  assert.equal(card.vehicleDraft.values.phone_id, "");
+  await assert.rejects(card.action("reviewSettings"), /אותו משתמש/);
+  assert.deepEqual(calls, []);
+});
+
+test("binding review rejects a changed recipient, Bluetooth identity, owner, settings or new active session", async () => {
+  for (const mutate of [
+    ({ data }) => { data.people[0].user_id = "other"; },
+    ({ data }) => { data.phones[1].bluetooth_devices.pop(); },
+    ({ data }) => { data.phones[1].bluetooth_devices[1].name = "אחר"; },
+    ({ data }) => { data.phones[1].phone_name = "טלפון שונה"; },
+    ({ data }) => { Object.assign(data.cars[1], { phone_id: "android", return_source: "bluetooth", bluetooth_id: "two" }); },
+    ({ data }) => { data.user_id = "other"; },
+    ({ data }) => { data.cars[0].assigned_user = "other"; },
+    ({ data }) => { data.cars[0].return_source = "android_auto"; },
+    ({ sessions }) => { sessions.push({ vehicle: firstCar }); },
+  ]) {
+    const scene = await returnGarage({ person_id: "person.demo", phone_id: "android" });
+    const { card, choose, calls } = scene;
+    await choose("return_source", "bluetooth");
+    await choose("bluetooth_id", "two");
+    await card.action("reviewSettings");
+    mutate(scene);
+    await assert.rejects(card.action("saveSettings"));
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("default-only changes leave the whole binding untouched, opting out keeps the linked phone", async () => {
+  const link = { person_id: "person.demo", phone_id: "android", return_source: "bluetooth", bluetooth_id: "two" };
+  const { card, choose, inputs, calls } = await returnGarage(link);
+  inputs["[name=preferred]"].checked = true;
+  await card.action("reviewSettings");
+  await card.action("saveSettings");
+  assert.deepEqual(calls, [["vehicle_settings", { vehicle: firstCar, default_vehicle: true, confirm: true }]]);
+  inputs["[name=preferred]"].checked = false;
+  await card.action("manageCar", firstCar);
+  await choose("return_source", "off");
+  await card.action("reviewSettings");
+  await card.action("saveSettings");
+  assert.deepEqual(calls[1], ["vehicle_settings", {
+    vehicle: firstCar, phone_id: "android", person_id: "person.demo", return_source: "off",
+    bluetooth_id: "", confirm: true,
+  }]);
 });
 
 test("personal default fills an empty form without changing the household selection", async () => {

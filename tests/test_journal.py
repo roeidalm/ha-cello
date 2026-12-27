@@ -49,7 +49,7 @@ class Fixture:
             state=ConfigEntryState.LOADED,
             entry_id=PHONE,
             disabled_by=None,
-            data={"user_id": OWNER, "device_name": "Test Phone"},
+            data={"user_id": OWNER, "device_name": "Test Phone", "os_name": "iOS", "model": "iPhone"},
         )
         self.hass = Mock()
         self.user = SimpleNamespace(is_active=True, is_admin=True)
@@ -188,7 +188,8 @@ async def test_failed_polls_and_recovery_once_across_reload(sim, exception, mapp
     assert (await sim.read())["status"] == "online"
     for args in sim.send.await_args_list:
         assert args.args[:2] == ("notify", "mobile_app_test_phone") and args.kwargs["blocking"]
-        assert set(args.args[2]["data"]) == {"url", "tag"}
+        assert set(args.args[2]["data"]) == {"url", "clickAction", "tag"}
+        assert args.args[2]["data"]["clickAction"] == args.args[2]["data"]["url"] == automatic.DASHBOARD
     combined = repr((status, sim.send.await_args_list, sim.saved))
     for item in (VEHICLE, OWNER, PHONE, PARKED.zone, "untrusted error detail"):
         assert item not in combined
@@ -291,6 +292,23 @@ async def test_matching_profiles_send_once_and_new_owner_never_gets_old_recovery
     await sim.boot()
     await sim.j.failed()
     await sim.poll()
+    sim.send.assert_awaited_once()
+
+
+async def test_changed_person_blocks_android_alert_even_with_old_renewal_profile(sim, monkeypatch):
+    sim.phone.data.update(os_name="Android", model="Synthetic", device_id="registered-device")
+    sim.c.fleet.bindings[VEHICLE] = {"owner": OWNER, "phone": PHONE, "person": "person.driver"}
+    matches = Mock(return_value=True)
+    monkeypatch.setattr(journal, "person_matches", matches)
+    await sim.poll()
+    assert (await sim.read())["alerts"] is True
+    matches.return_value = False
+    await sim.j.failed()
+    await sim.poll()
+    sim.send.assert_not_awaited()
+    assert (await sim.read())["alerts"] is False
+    matches.return_value = True
+    await sim.j.failed()
     sim.send.assert_awaited_once()
 
 
